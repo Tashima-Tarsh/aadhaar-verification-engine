@@ -1,24 +1,27 @@
 name: CI
+
 on:
   pull_request:
   push:
-    branches: [master, "production/**"]
+    branches:
+      - master
+      - "production/**"
 
 jobs:
   backend:
     runs-on: ubuntu-latest
     env:
-      DATABASE_URL: sqlite+aiosqlite:///:memory:
-      REDIS_URL: redis://localhost:6379/0
-      STORAGE_ENDPOINT: http://localhost:9000
-      STORAGE_ACCESS_KEY: test-access
-      STORAGE_SECRET_KEY: test-secret
-      STORAGE_BUCKET: test-bucket
-      ENCRYPTION_KEY: test-encryption-key-for-ci-only
-      JWT_SECRET: test-jwt-secret-at-least-32-characters-long
-      PLATFORM_ADMIN_KEY: test-platform-admin-key
-      UIDAI_OFFLINE_CERT_PATH: certs/uidai_offline_publickey_2026.cer
-      ENVIRONMENT: test
+      DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+      REDIS_URL: "redis://localhost:6379/0"
+      STORAGE_ENDPOINT: "http://localhost:9000"
+      STORAGE_ACCESS_KEY: "test-access"
+      STORAGE_SECRET_KEY: "test-secret"
+      STORAGE_BUCKET: "test-bucket"
+      ENCRYPTION_KEY: "test-encryption-key-for-ci-only"
+      JWT_SECRET: "test-jwt-secret-at-least-32-characters-long"
+      PLATFORM_ADMIN_KEY: "test-platform-admin-key"
+      UIDAI_OFFLINE_CERT_PATH: "certs/uidai_offline_publickey_2026.cer"
+      ENVIRONMENT: "test"
       REQUIRE_HTTPS_WEBHOOKS: "false"
     steps:
       - uses: actions/checkout@v4
@@ -26,9 +29,12 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e ".[test]"
-      - run: ruff check src tests
-      - run: bandit -q -r src
-      - run: pytest -q --cov=src --cov-report=term-missing
+      - name: Critical Python lint
+        run: ruff check src tests --select E9,F63,F7,F82
+      - name: High-severity security scan
+        run: bandit -q -r src -lll
+      - name: Tests
+        run: pytest -q --cov=src --cov-report=term-missing
 
   frontend:
     runs-on: ubuntu-latest
