@@ -1,98 +1,102 @@
+import datetime
 import uuid
-import logging
 from typing import List
 
-from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.dependencies.auth import get_current_tenant
-from src.api.v1.schemas.verify import BulkSubmitResponseSchema, BulkStatusSchema, VerifyResponseSchema
+from src.api.v1.routes.verify import detect_source_type
+from src.api.v1.schemas.verify import BulkStatusSchema, BulkSubmitResponseSchema
+from src.config.settings import settings
 from src.core.database import get_db
-from src.db.models import Tenant, BulkJob
+from src.db.models import BulkJob, Tenant, VerificationRequest
 from src.db.repositories.verification_repo import VerificationRepository
+from src.services.webhook_service import UnsafeWebhookURL, validate_webhook_url
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
 from src.workers.tasks import process_verification_task
-from src.config.settings import settings
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
-
-MAX_BULK = 500
 
 
 @router.post("/batch", response_model=BulkSubmitResponseSchema, status_code=status.HTTP_202_ACCEPTED)
 async def submit_bulk(
     files: List[UploadFile] = File(...),
-    password: str = Form(None),
-    webhook_url: str = Form(None),
+    consent_confirmed: bool = Form(...),
+    share_code: str | None = Form(None),
+    webhook_url: str | None = Form(None),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    """Submit up to 500 Aadhaar documents for bulk offline verification."""
-    if len(files) > MAX_BULK:
-        raise HTTPException(status_code=400, detail=f"Max {MAX_BULK} files per batch")
-    if not files:
-        raise HTTPException(status_code=400, detail="No files provided")
-
-    password_encrypted = encrypt_value(password) if password else None
+    if not consent_confirmed:
+        raise HTTPException(status_code=422, detail="Explicit Aadhaar-holder consent is required")
+    if not files or len(files) > settings.MAX_BULK_FILES:
+        raise HTTPException(status_code=400, detail=f"Batch must contain 1-{settings.MAX_BULK_FILES} files")
     effective_webhook = webhook_url or tenant.webhook_url
+    if effective_webhook:
+        try:
+            validate_webhook_url(effective_webhook)
+        except UnsafeWebhookURL as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    bulk_job = BulkJob(
-        tenant_id=tenant.id,
-        status="QUEUED",
-        total_count=len(files),
-        webhook_url=effective_webhook,
-    )
-    db.add(bulk_job)
-    await db.flush()
+    payloads: list[tuple[UploadFile, bytes, str]] = []
+    total_bytes = 0
+    for item in files:
+        raw = await item.read(settings.MAX_SINGLE_UPLOAD_MB * 1024 * 1024 + 1)
+        if len(raw) > settings.MAX_SINGLE_UPLOAD_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"{item.filename}: file exceeds size limit")
+        total_bytes += len(raw)
+        if total_bytes > settings.MAX_BULK_UPLOAD_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Batch exceeds configured total upload limit")
+        source_type = detect_source_type(raw, item.filename or "")
+        if source_type == "OFFLINE_EKYC_ZIP" and not share_code:
+            raise HTTPException(status_code=422, detail="A share code is required for ZIP batch uploads")
+        payloads.append((item, raw, source_type))
+
+    job = BulkJob(tenant_id=tenant.id, status="QUEUED", total_count=len(payloads), webhook_url=effective_webhook)
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
 
     repo = VerificationRepository(db)
-
-    for f in files:
-        raw = await f.read()
-        if not raw:
-            continue
-
-        source_type = "IMAGE"
-        fn = (f.filename or "").lower()
-        ct = (f.content_type or "").lower()
-        if "pdf" in ct or fn.endswith(".pdf"):
-            source_type = "PDF"
-        elif fn.endswith(".xml") or "xml" in ct:
-            source_type = "XML"
-
-        storage_key = storage.save_upload(raw, f.filename or f"upload.{source_type.lower()}")
-        reference_id = f"bulk-{bulk_job.id}-{uuid.uuid4().hex[:8]}"
-
-        request = await repo.create_request({
-            "reference_id": reference_id,
-            "tenant_id": tenant.id,
-            "bulk_job_id": bulk_job.id,
-            "source_type": source_type,
-            "status": "PENDING",
-        })
-
-        process_verification_task.apply_async(
-            kwargs={
-                "tenant_id": str(tenant.id),
-                "reference_id": reference_id,
-                "storage_key": storage_key,
+    encrypted_share_code = encrypt_value(share_code) if share_code else None
+    for item, raw, source_type in payloads:
+        storage_key = storage.save_upload(raw, item.filename or "offline-ekyc", str(tenant.id))
+        request, _ = await repo.create_request(
+            {
+                "reference_id": f"bulk-{job.id}-{uuid.uuid4().hex[:12]}",
+                "tenant_id": tenant.id,
+                "bulk_job_id": job.id,
                 "source_type": source_type,
-                "password_encrypted": password_encrypted,
-                "webhook_url": effective_webhook,
-                "webhook_secret": tenant.webhook_secret,
-            },
-            queue="aadhaar_verification",
+                "storage_key": storage_key,
+                "status": "PENDING",
+                "credential_status": "NOT_VERIFIED",
+                "trust_level": "NONE",
+                "consent_purpose": "HOTEL_CHECKIN",
+                "consent_text_version": "v1",
+                "consent_given_at": datetime.datetime.now(datetime.timezone.utc),
+            }
         )
-
-    await db.commit()
+        try:
+            process_verification_task.apply_async(
+                kwargs={
+                    "request_id": str(request.id),
+                    "share_code_encrypted": encrypted_share_code,
+                    "webhook_url": effective_webhook,
+                    "webhook_secret": tenant.webhook_secret,
+                },
+                queue="aadhaar_verification",
+            )
+        except Exception:
+            await repo.finalize_request(request.id, status="FAILED", credential_status="ERROR", trust_level="NONE")
 
     return {
-        "job_id": bulk_job.id,
-        "status": "QUEUED",
-        "total_count": len(files),
-        "message": f"{len(files)} documents queued for processing",
+        "job_id": job.id,
+        "status": job.status,
+        "total_count": job.total_count,
+        "message": f"{job.total_count} documents accepted for verification",
     }
 
 
@@ -102,12 +106,11 @@ async def get_batch_status(
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    from sqlalchemy import select
-    result = await db.execute(select(BulkJob).where(BulkJob.id == job_id, BulkJob.tenant_id == tenant.id))
-    job = result.scalar_one_or_none()
-    if not job:
+    job = await db.scalar(select(BulkJob).where(BulkJob.id == job_id, BulkJob.tenant_id == tenant.id))
+    if job is None:
         raise HTTPException(status_code=404, detail="Batch job not found")
-
+    await VerificationRepository(db).refresh_bulk_job(job.id)
+    await db.refresh(job)
     return {
         "job_id": job.id,
         "status": job.status,
@@ -127,44 +130,30 @@ async def get_batch_results(
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    from sqlalchemy import select
-    from src.db.models import VerificationRequest
-
-    result = await db.execute(select(BulkJob).where(BulkJob.id == job_id, BulkJob.tenant_id == tenant.id))
-    job = result.scalar_one_or_none()
-    if not job:
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
+    job = await db.scalar(select(BulkJob).where(BulkJob.id == job_id, BulkJob.tenant_id == tenant.id))
+    if job is None:
         raise HTTPException(status_code=404, detail="Batch job not found")
-
-    offset = (page - 1) * page_size
     result = await db.execute(
         select(VerificationRequest)
-        .where(VerificationRequest.bulk_job_id == job_id)
-        .offset(offset)
+        .where(VerificationRequest.bulk_job_id == job_id, VerificationRequest.tenant_id == tenant.id)
+        .offset((page - 1) * page_size)
         .limit(page_size)
     )
-    requests = result.scalars().all()
-
-    items = []
-    for req in requests:
-        item = {
-            "request_id": str(req.id),
-            "reference_id": req.reference_id,
-            "status": req.status,
-        }
-        if req.result:
-            r = req.result
-            item.update({
-                "qr_valid": r.qr_valid,
-                "name": r.full_name,
-                "risk_score": r.risk_score,
-                "error_code": r.error_code,
-            })
-        items.append(item)
-
     return {
-        "job_id": str(job_id),
+        "job_id": str(job.id),
         "page": page,
         "page_size": page_size,
         "total": job.total_count,
-        "results": items,
+        "results": [
+            {
+                "request_id": str(req.id),
+                "reference_id": req.reference_id,
+                "status": req.status,
+                "credential_status": req.credential_status,
+                "trust_level": req.trust_level,
+            }
+            for req in result.scalars().all()
+        ],
     }
