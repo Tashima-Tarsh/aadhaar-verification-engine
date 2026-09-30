@@ -23,7 +23,7 @@ class Tenant(Base):
     __tablename__ = "tenants"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name = Column(String(100), nullable=False, unique=True, index=True)
+    name = Column(String(100), nullable=False, index=True)
     api_key_hash = Column(String(64), nullable=False, unique=True, index=True)
     webhook_url = Column(String(500), nullable=True)
     webhook_secret = Column(String(255), nullable=True)
