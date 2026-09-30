@@ -137,7 +137,7 @@ def dispatch_webhook_task(self, url: str, payload: dict, secret: str | None = No
     from src.services.webhook_service import WebhookService
 
     try:
-        ok = asyncio.run(WebhookService.dispatch(url, payload, secret=secret, max_retries=0))
+        signing_secret = decrypt_value(secret) if secret else None\n        ok = asyncio.run(WebhookService.dispatch(url, payload, secret=signing_secret, max_retries=0))
         if not ok:
             raise RuntimeError("Webhook delivery failed")
         return True
