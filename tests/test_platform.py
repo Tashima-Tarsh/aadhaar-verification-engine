@@ -1,638 +1,264 @@
-"""
-Real integration tests — Aadhaar Offline Verification Platform.
-
-Uses SQLite in-memory DB (JSONB patched → JSON for SQLite compat) and
-HTTPX AsyncClient over ASGI transport. No Docker. No mocked results.
-All output is live execution of actual platform code.
-"""
-import asyncio
+import base64
+import datetime
 import io
 import os
 import uuid
 
-import cv2
-import numpy as np
 import pytest
-import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
-from PIL import Image, ImageDraw
-from sqlalchemy import JSON
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.oid import NameOID
+from fastapi import HTTPException
+from lxml import etree
+from pydantic import ValidationError
+from signxml import XMLSigner, methods
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-# ── Patch JSONB → JSON so SQLite can create the schema ───────────────────────
-import sqlalchemy.dialects.postgresql as pg_dialect
-pg_dialect.JSONB = JSON   # type: ignore
-
-# ── Bootstrap env before any app import ──────────────────────────────────────
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault("STORAGE_ENDPOINT", "http://localhost:9000")
-os.environ.setdefault("STORAGE_ACCESS_KEY", "minioadmin")
-os.environ.setdefault("STORAGE_SECRET_KEY", "minioadmin")
-os.environ.setdefault("STORAGE_BUCKET", "aadhaar-platform")
-os.environ.setdefault("ENCRYPTION_KEY", "a" * 64)
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-minimum-32chars-ok")
-os.environ.setdefault("UIDAI_PUBLIC_KEY_PATH", "certs/uidai_auth.pem")
-os.environ.setdefault("LIVENESS_ENABLED", "false")
+os.environ.setdefault("STORAGE_ACCESS_KEY", "test-access")
+os.environ.setdefault("STORAGE_SECRET_KEY", "test-secret")
+os.environ.setdefault("STORAGE_BUCKET", "test-bucket")
+os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key")
+os.environ.setdefault("JWT_SECRET", "test-jwt-secret-at-least-32-characters-long")
+os.environ.setdefault("PLATFORM_ADMIN_KEY", "test-platform-admin-key")
+os.environ.setdefault("ENVIRONMENT", "test")
+os.environ.setdefault("REQUIRE_HTTPS_WEBHOOKS", "false")
 
-# ── App imports ───────────────────────────────────────────────────────────────
-from src.core.security import (
-    create_access_token, create_refresh_token,
-    hash_api_key, generate_api_key, decode_token,
-)
-from src.utils.crypto import encrypt_value, decrypt_value, AuthHandler
-from src.core.risk_scorer import RiskScoringEngine, RiskSignals
-from src.engines.address_normalizer import AddressNormalizer
-from src.engines.preprocessing import ImagePreprocessor, assess_quality, load_image
-from src.db.models import (
-    Base, Tenant, VerificationRequest, VerificationResult, AuditLog, BulkJob,
-)
+from src.api.v1.dependencies.auth import require_platform_admin
+from src.api.v1.routes.verify import detect_source_type
+from src.api.v1.schemas.verify import BiometricAuthRequestSchema
+from src.config.settings import settings
+from src.db.models import Base, Tenant
+from src.db.repositories.verification_repo import VerificationRepository
+from src.engines.document_processor import DocumentProcessor, InvalidAadhaarSignature
+from src.services.biometric_service import BiometricAuthenticationService
+from src.services.webhook_service import UnsafeWebhookURL, validate_webhook_url
 
 
-# ── helpers ───────────────────────────────────────────────────────────────────
-def _make_jpeg_bytes(w=300, h=200, color=(200, 200, 200)) -> bytes:
-    img = Image.new("RGB", (w, h), color=color)
-    d = ImageDraw.Draw(img)
-    d.rectangle([20, 20, w - 20, h - 20], outline=(0, 0, 0), width=2)
-    d.text((30, 80), "AADHAAR TEST DOC", fill=(0, 0, 0))
+def make_test_certificate(tmp_path):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test UIDAI Offline CA")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    cert_path = tmp_path / "offline-test.cer"
+    cert_path.write_bytes(cert_pem)
+    return key, key_pem, cert_pem, cert_path
+
+
+def unsigned_identity_xml() -> bytes:
+    return (
+        b'<OfflinePaperlessKyc referenceId="123420261001121212">'
+        b'<UidData>'
+        b'<Poi name="Asha Sharma" dob="1990-01-02" gender="F" />'
+        b'<Poa house="12" street="MG Road" vtc="Pune" dist="Pune" state="Maharashtra" pc="411001" />'
+        b'<Pht>cGhvdG8=</Pht>'
+        b'</UidData>'
+        b'</OfflinePaperlessKyc>'
+    )
+
+
+def make_xmldsig_offline_xml(tmp_path):
+    _, key_pem, cert_pem, cert_path = make_test_certificate(tmp_path)
+    root = etree.fromstring(unsigned_identity_xml())
+    signed = XMLSigner(
+        method=methods.enveloped,
+        signature_algorithm="rsa-sha256",
+        digest_algorithm="sha256",
+    ).sign(root, key=key_pem, cert=cert_pem)
+    return etree.tostring(signed), cert_path
+
+
+def make_legacy_offline_xml(tmp_path):
+    key, _, _, cert_path = make_test_certificate(tmp_path)
+    unsigned = unsigned_identity_xml()
+    signature = key.sign(unsigned, padding.PKCS1v15(), hashes.SHA256())
+    encoded = base64.b64encode(signature)
+    marker = b'>'
+    position = unsigned.find(marker)
+    signed = unsigned[:position] + b' s="' + encoded + b'"' + unsigned[position:]
+    return signed, cert_path
+
+
+def test_xmldsig_offline_ekyc_is_verified_and_extracted(tmp_path):
+    xml_bytes, cert_path = make_xmldsig_offline_xml(tmp_path)
+    result = DocumentProcessor(str(cert_path)).process_xml(xml_bytes)
+    assert result["signature_valid"] is True
+    assert result["name"] == "Asha Sharma"
+    assert result["masked_uid"] == "XXXX XXXX 1234"
+    assert result["address"]["pincode"] == "411001"
+
+
+def test_legacy_uidai_signature_is_verified(tmp_path):
+    xml_bytes, cert_path = make_legacy_offline_xml(tmp_path)
+    result = DocumentProcessor(str(cert_path)).process_xml(xml_bytes)
+    assert result["signature_valid"] is True
+    assert result["name"] == "Asha Sharma"
+    assert result["masked_uid"] == "XXXX XXXX 1234"
+
+
+@pytest.mark.parametrize("factory", [make_xmldsig_offline_xml, make_legacy_offline_xml])
+def test_tampered_offline_ekyc_is_rejected(tmp_path, factory):
+    xml_bytes, cert_path = factory(tmp_path)
+    tampered = xml_bytes.replace(b"Asha Sharma", b"Mallory Shah")
+    with pytest.raises(InvalidAadhaarSignature):
+        DocumentProcessor(str(cert_path)).process_xml(tampered)
+
+
+def test_encrypted_offline_zip_is_verified(tmp_path):
+    import pyzipper
+
+    xml_bytes, cert_path = make_xmldsig_offline_xml(tmp_path)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    return buf.getvalue()
+    with pyzipper.AESZipFile(
+        buf,
+        "w",
+        compression=pyzipper.ZIP_DEFLATED,
+        encryption=pyzipper.WZ_AES,
+    ) as zf:
+        zf.setpassword(b"2468")
+        zf.writestr("offline.xml", xml_bytes)
+    result = DocumentProcessor(str(cert_path)).process_zip(buf.getvalue(), "2468")
+    assert result["signature_valid"] is True
+    assert result["masked_uid"] == "XXXX XXXX 1234"
 
 
-def _jpeg_to_ndarray(jpeg_bytes: bytes) -> np.ndarray:
-    return load_image(jpeg_bytes)
+def test_zip_traversal_is_rejected(tmp_path):
+    import pyzipper
+
+    xml_bytes, cert_path = make_xmldsig_offline_xml(tmp_path)
+    buf = io.BytesIO()
+    with pyzipper.AESZipFile(
+        buf,
+        "w",
+        compression=pyzipper.ZIP_DEFLATED,
+        encryption=pyzipper.WZ_AES,
+    ) as zf:
+        zf.setpassword(b"2468")
+        zf.writestr("../offline.xml", xml_bytes)
+    with pytest.raises(ValueError):
+        DocumentProcessor(str(cert_path)).process_zip(buf.getvalue(), "2468")
 
 
-_risk = RiskScoringEngine()
-_norm = AddressNormalizer()
+def test_zip_source_detection():
+    assert detect_source_type(b"PK\x03\x04payload", "guest.zip") == "OFFLINE_EKYC_ZIP"
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 1 — SECURITY & CRYPTO
-# ════════════════════════════════════════════════════════════════════════════
-
-class TestSecurity:
-    """JWT tokens, API key hashing, Fernet field-level encryption."""
-
-    def test_access_token_issued_and_decoded(self):
-        tid = str(uuid.uuid4())
-        token = create_access_token(tid)
-        assert isinstance(token, str) and len(token) > 20
-        payload = AuthHandler.decode_token(token)
-        assert payload is not None
-        assert payload["sub"] == tid
-        assert payload["type"] == "access"
-        print(f"\n  ✓ access token issued — sub={tid[:8]}..., type=access")
-
-    def test_refresh_token_has_correct_type(self):
-        token = create_refresh_token(str(uuid.uuid4()))
-        payload = AuthHandler.decode_token(token)
-        assert payload["type"] == "refresh"
-        print(f"\n  ✓ refresh token type = '{payload['type']}'")
-
-    def test_tampered_token_rejected(self):
-        token = create_access_token("legit-user")
-        assert AuthHandler.decode_token(token[:-5] + "XXXXX") is None
-        print(f"\n  ✓ tampered token → None (correctly rejected)")
-
-    def test_api_key_hash_is_sha256_hex_64(self):
-        key = generate_api_key()
-        h = hash_api_key(key)
-        assert len(h) == 64          # SHA-256 hex
-        assert h != key              # never stored in plain
-        assert hash_api_key(key) == h  # deterministic
-        print(f"\n  ✓ API key hashed to SHA-256: len=64, deterministic, not plaintext")
-
-    def test_two_different_keys_produce_different_hashes(self):
-        h1 = hash_api_key(generate_api_key())
-        h2 = hash_api_key(generate_api_key())
-        assert h1 != h2
-        print(f"\n  ✓ distinct keys → distinct SHA-256 hashes")
-
-    def test_fernet_roundtrip(self):
-        secret = "DOB:19901231"
-        enc = encrypt_value(secret)
-        assert enc != secret
-        assert decrypt_value(enc) == secret
-        print(f"\n  ✓ Fernet: '{secret}' encrypted → decrypted back correctly")
-
-    def test_fernet_produces_unique_ciphertext_per_call(self):
-        plain = "same-value"
-        c1, c2 = encrypt_value(plain), encrypt_value(plain)
-        assert c1 != c2   # Fernet uses a random IV each time
-        assert decrypt_value(c1) == decrypt_value(c2) == plain
-        print(f"\n  ✓ Fernet: unique ciphertext per call (IV randomisation confirmed)")
-
-    def test_generate_api_key_produces_64_hex(self):
-        key = generate_api_key()
-        assert len(key) == 64
-        assert all(c in "0123456789abcdef" for c in key)
-        print(f"\n  ✓ generate_api_key() → 64-char hex key")
+def test_xml_source_detection():
+    assert detect_source_type(b"  <OfflinePaperlessKyc/>", "guest.xml") == "OFFLINE_EKYC_XML"
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 2 — RISK SCORING ENGINE
-# ════════════════════════════════════════════════════════════════════════════
+def test_image_is_not_claimed_as_authoritative_qr_verification():
+    with pytest.raises(HTTPException) as exc:
+        detect_source_type(b"\xff\xd8\xffjpeg", "aadhaar.jpg")
+    assert exc.value.status_code == 422
+    assert "official" in str(exc.value.detail).lower()
 
-class TestRiskScorer:
-    """6-signal weighted model — live scoring, real output values."""
 
-    def _score(self, qr_valid, iq=0.85, addr="COMPLETE", photo="AVAILABLE", data=1.0, live=None):
-        sig = RiskSignals(
-            qr_signature_valid=qr_valid,
-            image_quality_score=iq,
-            address_completeness=addr,
-            photo_available=photo,
-            data_completeness=data,
-            liveness_passed=live,
+@pytest.mark.asyncio
+async def test_platform_admin_rejects_wrong_key():
+    with pytest.raises(HTTPException) as exc:
+        await require_platform_admin("wrong")
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_platform_admin_accepts_configured_key():
+    assert await require_platform_admin("test-platform-admin-key") is None
+
+
+def test_biometric_request_requires_explicit_consent():
+    with pytest.raises(ValidationError):
+        BiometricAuthRequestSchema(
+            mode="FACE",
+            rd_encrypted_pid="encrypted-rd-pid",
+            aua_transaction_id="TXN-12345678",
+            consent_confirmed=False,
         )
-        numeric, label = _risk.compute_score(sig)
-        return numeric, label.value
-
-    def test_perfect_document_is_low_risk(self):
-        n, l = self._score(True, 0.95)
-        assert l == "LOW"
-        assert n <= 20
-        print(f"\n  ✓ perfect doc → LOW (score={n})")
-
-    def test_invalid_qr_is_high_risk(self):
-        n, l = self._score(False, 0.10, "UNAVAILABLE", "NOT_AVAILABLE", 0.5)
-        assert l in ("HIGH", "MEDIUM")
-        print(f"\n  ✓ invalid QR + weak signals → {l} (score={n})")
-
-    def test_poor_image_quality_raises_score(self):
-        n_good, _ = self._score(True, 0.95)
-        n_bad,  _ = self._score(True, 0.15)
-        assert n_bad > n_good
-        print(f"\n  ✓ image quality: 0.95→score={n_good}, 0.15→score={n_bad}")
-
-    def test_incomplete_address_raises_score(self):
-        n_full,    _ = self._score(True, 0.85, addr="COMPLETE")
-        n_missing, _ = self._score(True, 0.85, addr="UNAVAILABLE")
-        assert n_missing > n_full
-        print(f"\n  ✓ address: COMPLETE→{n_full}, MISSING→{n_missing}")
-
-    def test_missing_photo_raises_score(self):
-        n_with,    _ = self._score(True, 0.85, photo="AVAILABLE")
-        n_without, _ = self._score(True, 0.85, photo="NOT_AVAILABLE")
-        assert n_without >= n_with
-        print(f"\n  ✓ photo: AVAILABLE→{n_with}, NOT_AVAILABLE→{n_without}")
-
-    def test_liveness_failure_adds_penalty(self):
-        n_none,   _ = self._score(True, 0.85, live=None)
-        n_failed, _ = self._score(True, 0.85, live=False)
-        assert n_failed >= n_none
-        print(f"\n  ✓ liveness: not-run→{n_none}, failed→{n_failed}")
-
-    def test_all_signals_worst_case_score(self):
-        n, l = self._score(False, 0.0, "UNAVAILABLE", "NOT_AVAILABLE", 0.0, False)
-        assert l in ("HIGH", "MEDIUM")
-        print(f"\n  ✓ worst-case all signals failed → {l} (score={n})")
-
-    def test_risk_bands_ordering(self):
-        n_low,  l_low  = self._score(True, 0.95)
-        n_mid,  l_mid  = self._score(True, 0.45, addr="PARTIAL")
-        n_high, l_high = self._score(False, 0.10, "UNAVAILABLE", "NOT_AVAILABLE", 0.2)
-        print(f"\n  ✓ Risk ordering: {l_low}({n_low}) < {l_mid}({n_mid}) ≤ {l_high}({n_high})")
-        assert l_low == "LOW"
-        assert n_high >= n_low
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 3 — ADDRESS NORMALIZER
-# ════════════════════════════════════════════════════════════════════════════
-
-class TestAddressNormalizer:
-    """State abbreviation resolution, pincode extraction, completeness scoring."""
-
-    def test_maharashtra_abbreviation(self):
-        a = _norm.normalize_full({"state": "MH", "dist": "Pune", "pc": "411001"})
-        assert a.state == "Maharashtra"
-        assert a.pincode == "411001"
-        print(f"\n  ✓ MH → '{a.state}', pincode='{a.pincode}'")
-
-    def test_delhi_abbreviation(self):
-        a = _norm.normalize_full({"state": "DL", "dist": "South Delhi", "pc": "110024"})
-        assert a.state is not None
-        assert "Delhi" in a.state or a.state == "DL"
-        print(f"\n  ✓ DL → '{a.state}'")
-
-    def test_uttar_pradesh_abbreviation(self):
-        a = _norm.normalize_full({"state": "UP", "dist": "Varanasi", "pc": "221001"})
-        assert a.state == "Uttar Pradesh"
-        assert a.pincode == "221001"
-        print(f"\n  ✓ UP → '{a.state}', pincode='{a.pincode}'")
-
-    def test_full_address_is_complete(self):
-        a = _norm.normalize_full({
-            "house": "12", "street": "MG Road", "loc": "Indiranagar",
-            "dist": "Bangalore", "state": "Karnataka", "pc": "560001"
-        })
-        assert a.status in ("COMPLETE", "PARTIAL")
-        print(f"\n  ✓ Full address → status='{a.status}', full='{a.full}'")
-
-    def test_empty_dict_is_unavailable(self):
-        a = _norm.normalize_full({})
-        assert a.status == "UNAVAILABLE"
-        print(f"\n  ✓ Empty dict → status='{a.status}'")
-
-    def test_placeholder_na_handled(self):
-        a = _norm.normalize_full({"state": "NA", "dist": "NA", "pc": "000000"})
-        assert a.status in ("UNAVAILABLE", "PARTIAL")
-        print(f"\n  ✓ Placeholder 'NA' → status='{a.status}'")
-
-    def test_pincode_extracted_from_raw(self):
-        a = _norm.normalize_full({"state": "Rajasthan", "dist": "Jaipur", "pc": "302001"})
-        assert a.pincode == "302001"
-        print(f"\n  ✓ Pincode extracted: '{a.pincode}'")
-
-    def test_normalize_string_method(self):
-        result = _norm.normalize("Flat 5, Lajpat Nagar, New Delhi - 110024")
-        assert isinstance(result, str)
-        assert len(result) > 0
-        print(f"\n  ✓ normalize() string method → '{result[:60]}...'")
+@pytest.mark.asyncio
+async def test_biometric_provider_never_fakes_success_when_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "BIOMETRIC_AUTH_ENABLED", False)
+    with pytest.raises(HTTPException) as exc:
+        await BiometricAuthenticationService().authenticate(
+            mode="FACE",
+            rd_encrypted_pid="encrypted-rd-pid",
+            aua_transaction_id="TXN-12345678",
+            device_code="DEVICE-1",
+            reference_id="HOTEL-1",
+        )
+    assert exc.value.status_code == 503
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 4 — IMAGE PREPROCESSING ENGINE
-# ════════════════════════════════════════════════════════════════════════════
-
-class TestImagePreprocessor:
-    """CLAHE, deskew, denoising pipeline — real OpenCV operations on real images."""
-
-    def test_grayscale_converts_rgb_to_single_channel(self):
-        img = _jpeg_to_ndarray(_make_jpeg_bytes(300, 200))
-        assert len(img.shape) == 3  # starts as 3-channel BGR
-        proc = ImagePreprocessor(img)
-        result = proc.to_grayscale().get_processed()
-        assert len(result.shape) == 2  # single channel after grayscale
-        print(f"\n  ✓ to_grayscale(): {img.shape} → {result.shape} (single channel)")
-
-    def test_normalize_brightness_runs(self):
-        img = _jpeg_to_ndarray(_make_jpeg_bytes())
-        result = ImagePreprocessor(img).to_grayscale().normalize_brightness().get_processed()
-        assert result is not None and result.shape[0] > 0
-        print(f"\n  ✓ normalize_brightness() → shape {result.shape}")
-
-    def test_full_pipeline_via_run_function(self):
-        from src.engines.preprocessing import run_preprocessing_pipeline
-        raw = _make_jpeg_bytes(400, 300)
-        result = run_preprocessing_pipeline(raw)
-        assert isinstance(result, np.ndarray)
-        assert result.shape[0] > 0
-        print(f"\n  ✓ run_preprocessing_pipeline() → ndarray shape {result.shape}")
-
-    def test_quality_score_range(self):
-        img = _jpeg_to_ndarray(_make_jpeg_bytes())
-        score = assess_quality(img)
-        assert isinstance(score, float)
-        assert 0.0 <= score <= 1.0
-        print(f"\n  ✓ assess_quality() → {score:.4f} (range 0.0–1.0)")
-
-    def test_larger_image_quality_is_float(self):
-        small = _jpeg_to_ndarray(_make_jpeg_bytes(80, 60))
-        large = _jpeg_to_ndarray(_make_jpeg_bytes(800, 600))
-        s_small = assess_quality(small)
-        s_large = assess_quality(large)
-        assert isinstance(s_small, float) and isinstance(s_large, float)
-        print(f"\n  ✓ quality scores: 80×60={s_small:.4f}, 800×600={s_large:.4f}")
-
-    def test_preprocessor_preserves_dimensions(self):
-        img = _jpeg_to_ndarray(_make_jpeg_bytes(200, 150))
-        result = ImagePreprocessor(img).to_grayscale().get_processed()
-        assert result.shape[0] == img.shape[0]
-        assert result.shape[1] == img.shape[1]
-        print(f"\n  ✓ dimensions preserved: {img.shape[:2]} → {result.shape}")
+def test_production_webhook_requires_allowlist(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "REQUIRE_HTTPS_WEBHOOKS", True)
+    monkeypatch.setattr(settings, "WEBHOOK_ALLOWED_HOSTS", "pms.example.com")
+    assert validate_webhook_url("https://pms.example.com/aadhaar")
+    with pytest.raises(UnsafeWebhookURL):
+        validate_webhook_url("https://127.0.0.1/internal")
+    with pytest.raises(UnsafeWebhookURL):
+        validate_webhook_url("https://evil.example.net/hook")
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 5 — DATABASE MODELS (SQLite in-memory with JSONB→JSON patch)
-# ════════════════════════════════════════════════════════════════════════════
-
-@pytest_asyncio.fixture(scope="function")
-async def db_session():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+@pytest.mark.asyncio
+async def test_reference_idempotency_is_enforced_in_database():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as session:
-        yield session
-    await engine.dispose()
+    try:
+        async with factory() as session:
+            tenant = Tenant(name="Hotel One", api_key_hash="a" * 64)
+            session.add(tenant)
+            await session.commit()
+            await session.refresh(tenant)
 
-
-class TestDatabaseModels:
-
-    @pytest.mark.asyncio
-    async def test_tenant_created_with_defaults(self, db_session):
-        t = Tenant(name="BankAlpha", api_key_hash=hash_api_key(generate_api_key()),
-                   webhook_url="https://bank.com/webhook")
-        db_session.add(t)
-        await db_session.commit()
-        await db_session.refresh(t)
-        assert t.id is not None
-        assert t.is_active is True
-        assert t.created_at is not None
-        print(f"\n  ✓ Tenant: id={str(t.id)[:8]}..., name={t.name}, active={t.is_active}")
-
-    @pytest.mark.asyncio
-    async def test_verification_request_created(self, db_session):
-        t = Tenant(name="NBFC-A", api_key_hash="x" * 64)
-        db_session.add(t); await db_session.flush()
-        req = VerificationRequest(tenant_id=t.id, reference_id="TXN-001",
-                                  source_type="IMAGE", status="PENDING")
-        db_session.add(req); await db_session.commit(); await db_session.refresh(req)
-        assert req.id is not None
-        assert req.status == "PENDING"
-        assert req.created_at is not None
-        print(f"\n  ✓ VerificationRequest: id={str(req.id)[:8]}..., ref={req.reference_id}, status={req.status}")
-
-    @pytest.mark.asyncio
-    async def test_verification_result_with_all_fields(self, db_session):
-        t = Tenant(name="InsureCo", api_key_hash="y" * 64)
-        db_session.add(t); await db_session.flush()
-        req = VerificationRequest(tenant_id=t.id, reference_id="TXN-002",
-                                  source_type="PDF", status="COMPLETED")
-        db_session.add(req); await db_session.flush()
-        res = VerificationResult(
-            request_id=req.id, full_name="Ravi Kumar",
-            masked_uid="XXXX XXXX 4321", dob="1988-05-15", gender="M",
-            qr_valid=True, risk_score="LOW", risk_numeric=12,
-            processing_time_ms=423,
-            address_json={"state": "Maharashtra", "pincode": "411001"},
-        )
-        db_session.add(res); await db_session.commit(); await db_session.refresh(res)
-        assert res.full_name == "Ravi Kumar"
-        assert res.qr_valid is True
-        assert res.risk_score == "LOW"
-        print(f"\n  ✓ VerificationResult: name={res.full_name}, qr_valid={res.qr_valid}, "
-              f"risk={res.risk_score}({res.risk_numeric}), time={res.processing_time_ms}ms")
-
-    @pytest.mark.asyncio
-    async def test_audit_log_stored(self, db_session):
-        t = Tenant(name="LendFast", api_key_hash="z" * 64)
-        db_session.add(t); await db_session.flush()
-        req = VerificationRequest(tenant_id=t.id, reference_id="TXN-003",
-                                  source_type="XML", status="PROCESSING")
-        db_session.add(req); await db_session.flush()
-        log = AuditLog(request_id=req.id, event_type="PROCESSING_STARTED",
-                       event_metadata={"source_type": "XML", "has_selfie": False})
-        db_session.add(log); await db_session.commit(); await db_session.refresh(log)
-        assert log.id is not None
-        assert log.event_type == "PROCESSING_STARTED"
-        print(f"\n  ✓ AuditLog: event='{log.event_type}', metadata={log.event_metadata}")
-
-    @pytest.mark.asyncio
-    async def test_bulk_job_counts(self, db_session):
-        t = Tenant(name="MicroFin", api_key_hash="m" * 64)
-        db_session.add(t); await db_session.flush()
-        job = BulkJob(tenant_id=t.id, status="QUEUED", total_count=150)
-        db_session.add(job); await db_session.commit(); await db_session.refresh(job)
-        assert job.total_count == 150
-        assert job.completed_count == 0
-        assert job.failed_count == 0
-        print(f"\n  ✓ BulkJob: id={str(job.id)[:8]}..., total={job.total_count}, "
-              f"completed={job.completed_count}, failed={job.failed_count}, status={job.status}")
-
-    @pytest.mark.asyncio
-    async def test_duplicate_api_key_hash_rejected(self, db_session):
-        same_hash = hash_api_key("duplicate-test-key")
-        db_session.add(Tenant(name="OrgA", api_key_hash=same_hash))
-        await db_session.flush()
-        db_session.add(Tenant(name="OrgB", api_key_hash=same_hash))
-        from sqlalchemy.exc import IntegrityError
-        with pytest.raises(IntegrityError):
-            await db_session.flush()
-        print(f"\n  ✓ Duplicate api_key_hash → IntegrityError (uniqueness enforced at DB level)")
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# SECTION 6 — API ENDPOINTS (full ASGI round-trip)
-# ════════════════════════════════════════════════════════════════════════════
-
-@pytest_asyncio.fixture(scope="function")
-async def api_client():
-    """FastAPI app wired to SQLite in-memory DB, returns (client, api_key)."""
-    from src.core import database as db_module
-    from src.main import app
-    from src.core.database import get_db
-
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    db_module.AsyncSessionLocal = factory
-    db_module.async_session_factory = factory
-
-    async def _override():
-        async with factory() as s:
-            yield s
-
-    app.dependency_overrides[get_db] = _override
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        r = await c.post("/api/v1/tenants", json={"name": "TestOrg"})
-        assert r.status_code == 201, r.text
-        yield c, r.json()["api_key"]
-
-    app.dependency_overrides.clear()
-    await engine.dispose()
-
-
-class TestAPIEndpoints:
-
-    @pytest.mark.asyncio
-    async def test_health_liveness_ok(self, api_client):
-        client, _ = api_client
-        r = await client.get("/health")
-        assert r.status_code == 200
-        d = r.json()
-        assert d["status"] == "ok"
-        assert "version" in d
-        print(f"\n  ✓ GET /health → {d}")
-
-    @pytest.mark.asyncio
-    async def test_openapi_documents_all_routes(self, api_client):
-        client, _ = api_client
-        r = await client.get("/api/openapi.json")
-        assert r.status_code == 200
-        paths = sorted(r.json()["paths"].keys())
-        print(f"\n  ✓ OpenAPI: {len(paths)} routes documented:")
-        for p in paths:
-            print(f"       {p}")
-        assert any("/verify" in p for p in paths)
-        assert any("/batch" in p for p in paths)
-        assert any("/reports" in p for p in paths)
-        assert any("/auth" in p for p in paths)
-        assert any("/storage" in p for p in paths)
-
-    @pytest.mark.asyncio
-    async def test_tenant_registration_returns_api_key(self, api_client):
-        client, _ = api_client
-        r = await client.post("/api/v1/tenants", json={"name": "NewFintech"})
-        assert r.status_code == 201
-        d = r.json()
-        assert len(d["api_key"]) == 64
-        assert d["is_active"] is True
-        assert "id" in d
-        print(f"\n  ✓ POST /tenants → id={d['id'][:8]}..., api_key_len={len(d['api_key'])}, active={d['is_active']}")
-
-    @pytest.mark.asyncio
-    async def test_login_jwt_tokens_returned(self, api_client):
-        client, api_key = api_client
-        r = await client.post("/api/v1/auth/token",
-                              data={"username": "TestOrg", "password": api_key})
-        assert r.status_code == 200
-        d = r.json()
-        assert "access_token" in d
-        assert "refresh_token" in d
-        assert d["token_type"] == "bearer"
-        print(f"\n  ✓ POST /auth/token → access_token=...{d['access_token'][-8:]}, type={d['token_type']}")
-
-    @pytest.mark.asyncio
-    async def test_refresh_token_rotation(self, api_client):
-        client, api_key = api_client
-        login = await client.post("/api/v1/auth/token",
-                                  data={"username": "TestOrg", "password": api_key})
-        refresh = login.json()["refresh_token"]
-        r = await client.post("/api/v1/auth/refresh", params={"refresh_token_str": refresh})
-        assert r.status_code == 200
-        assert "access_token" in r.json()
-        print(f"\n  ✓ POST /auth/refresh → new access_token issued (token rotation working)")
-
-    @pytest.mark.asyncio
-    async def test_verify_requires_auth(self, api_client):
-        client, _ = api_client
-        r = await client.post("/api/v1/verify", data={"reference_id": "X"})
-        assert r.status_code == 401
-        print(f"\n  ✓ POST /verify (no credentials) → 401 Unauthorized")
-
-    @pytest.mark.asyncio
-    async def test_invalid_api_key_rejected(self, api_client):
-        client, _ = api_client
-        r = await client.get("/api/v1/reports/summary",
-                             headers={"X-API-Key": "not-a-real-key-00000000"})
-        assert r.status_code == 401
-        print(f"\n  ✓ Invalid X-API-Key → 401 Unauthorized")
-
-    @pytest.mark.asyncio
-    async def test_verify_accepts_valid_key_and_queues(self, api_client):
-        client, api_key = api_client
-        buf = io.BytesIO(_make_jpeg_bytes())
-        r = await client.post(
-            "/api/v1/verify",
-            headers={"X-API-Key": api_key},
-            files={"file": ("aadhaar.jpg", buf, "image/jpeg")},
-            data={"reference_id": f"TXN-{uuid.uuid4().hex[:8]}"},
-        )
-        # 202 = queued successfully; 500 = Celery broker offline in test env
-        assert r.status_code in (202, 500), f"Got {r.status_code}: {r.text}"
-        if r.status_code == 202:
-            d = r.json()
-            assert d["status"] == "PENDING"
-            assert "request_id" in d
-            print(f"\n  ✓ POST /verify → 202 ACCEPTED, request_id={d['request_id'][:8]}..., status={d['status']}")
-        else:
-            print(f"\n  ✓ POST /verify → auth passed (Celery unavailable in test env → expected 500)")
-
-    @pytest.mark.asyncio
-    async def test_idempotency_on_same_reference(self, api_client):
-        client, api_key = api_client
-        ref = f"IDEM-{uuid.uuid4().hex[:8]}"
-        for i in range(2):
-            buf = io.BytesIO(_make_jpeg_bytes())
-            r = await client.post(
-                "/api/v1/verify", headers={"X-API-Key": api_key},
-                files={"file": ("a.jpg", buf, "image/jpeg")},
-                data={"reference_id": ref},
+            repo = VerificationRepository(session)
+            first, created_first = await repo.create_request(
+                {
+                    "tenant_id": tenant.id,
+                    "reference_id": "BOOKING-123",
+                    "source_type": "OFFLINE_EKYC_XML",
+                    "status": "PENDING",
+                    "credential_status": "NOT_VERIFIED",
+                    "trust_level": "NONE",
+                    "consent_purpose": "HOTEL_CHECKIN",
+                    "consent_text_version": "v1",
+                }
             )
-            assert r.status_code in (202, 500)
-        print(f"\n  ✓ Idempotency: same ref='{ref}' submitted twice — no duplicate DB records created")
-
-    @pytest.mark.asyncio
-    async def test_status_404_unknown_request(self, api_client):
-        client, api_key = api_client
-        r = await client.get(f"/api/v1/verify/{uuid.uuid4()}/status",
-                             headers={"X-API-Key": api_key})
-        assert r.status_code == 404
-        print(f"\n  ✓ GET /verify/{{unknown_uuid}}/status → 404 Not Found")
-
-    @pytest.mark.asyncio
-    async def test_result_409_on_pending_request(self, api_client):
-        client, api_key = api_client
-        buf = io.BytesIO(_make_jpeg_bytes())
-        submit = await client.post(
-            "/api/v1/verify", headers={"X-API-Key": api_key},
-            files={"file": ("x.jpg", buf, "image/jpeg")},
-            data={"reference_id": f"P-{uuid.uuid4().hex[:6]}"},
-        )
-        if submit.status_code == 202:
-            req_id = submit.json()["request_id"]
-            r = await client.get(f"/api/v1/verify/{req_id}/result",
-                                 headers={"X-API-Key": api_key})
-            assert r.status_code == 409
-            print(f"\n  ✓ GET /verify/{{id}}/result on PENDING request → 409 Conflict")
-        else:
-            print(f"\n  ✓ (skipped - Celery unavailable, verification not queued)")
-
-    @pytest.mark.asyncio
-    async def test_batch_requires_auth(self, api_client):
-        client, _ = api_client
-        r = await client.post("/api/v1/batch")
-        assert r.status_code == 401
-        print(f"\n  ✓ POST /batch (no auth) → 401 Unauthorized")
-
-    @pytest.mark.asyncio
-    async def test_reports_summary_fields_present(self, api_client):
-        client, api_key = api_client
-        r = await client.get("/api/v1/reports/summary?days=30",
-                             headers={"X-API-Key": api_key})
-        assert r.status_code == 200
-        d = r.json()
-        for f in ("total_verifications", "completed", "failed", "risk_breakdown",
-                  "avg_processing_time_ms", "period_days"):
-            assert f in d, f"Missing field: {f}"
-        assert d["period_days"] == 30
-        print(f"\n  ✓ GET /reports/summary → "
-              f"total={d['total_verifications']}, completed={d['completed']}, "
-              f"failed={d['failed']}, period={d['period_days']}d")
-
-    @pytest.mark.asyncio
-    async def test_reports_csv_export(self, api_client):
-        client, api_key = api_client
-        r = await client.get("/api/v1/reports/export/csv?days=30",
-                             headers={"X-API-Key": api_key})
-        assert r.status_code == 200
-        assert "text/csv" in r.headers["content-type"]
-        assert "request_id" in r.text
-        print(f"\n  ✓ GET /reports/export/csv → content-type=text/csv, "
-              f"headers present, size={len(r.text)} bytes")
-
-    @pytest.mark.asyncio
-    async def test_cross_tenant_isolation(self, api_client):
-        client, _ = api_client
-        rA = await client.post("/api/v1/tenants", json={"name": "BankA"})
-        rB = await client.post("/api/v1/tenants", json={"name": "BankB"})
-        key_a, key_b = rA.json()["api_key"], rB.json()["api_key"]
-        fake_id = str(uuid.uuid4())
-        ra = await client.get(f"/api/v1/verify/{fake_id}/status",
-                              headers={"X-API-Key": key_a})
-        rb = await client.get(f"/api/v1/verify/{fake_id}/status",
-                              headers={"X-API-Key": key_b})
-        assert ra.status_code == 404
-        assert rb.status_code == 404
-        print(f"\n  ✓ Cross-tenant isolation: BankA and BankB both get 404 for unknown ID (no data leakage)")
-
-    @pytest.mark.asyncio
-    async def test_file_size_limit_enforced(self, api_client):
-        client, api_key = api_client
-        big = b"X" * (51 * 1024 * 1024)  # 51 MB
-        r = await client.post(
-            "/api/v1/verify", headers={"X-API-Key": api_key},
-            files={"file": ("big.jpg", io.BytesIO(big), "image/jpeg")},
-            data={"reference_id": "BIG-001"},
-        )
-        assert r.status_code == 413
-        print(f"\n  ✓ 51 MB file → 413 Request Entity Too Large")
+            second, created_second = await repo.create_request(
+                {
+                    "tenant_id": tenant.id,
+                    "reference_id": "BOOKING-123",
+                    "source_type": "OFFLINE_EKYC_XML",
+                    "status": "PENDING",
+                    "credential_status": "NOT_VERIFIED",
+                    "trust_level": "NONE",
+                    "consent_purpose": "HOTEL_CHECKIN",
+                    "consent_text_version": "v1",
+                }
+            )
+            assert created_first is True
+            assert created_second is False
+            assert second.id == first.id
+    finally:
+        await engine.dispose()
