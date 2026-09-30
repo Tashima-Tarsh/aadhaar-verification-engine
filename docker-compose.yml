@@ -1,141 +1,156 @@
-version: '3.8'
-
 services:
   db:
     image: postgres:15-alpine
-    container_name: aadhaar_db
     environment:
       POSTGRES_DB: aadhaar_platform
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: password
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: aadhaar_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin -d aadhaar_platform"]
+      test: ["CMD-SHELL", "pg_isready -U aadhaar_app -d aadhaar_platform"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
 
   redis:
     image: redis:7-alpine
-    container_name: aadhaar_redis
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}"]
+    volumes:
+      - redis_data:/data
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
 
   minio:
-    image: minio/minio
-    container_name: aadhaar_storage
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+    image: minio/minio:latest
     command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
     volumes:
       - minio_data:/data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      interval: 20s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >-
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD &&
+      mc mb --ignore-existing local/aadhaar-platform &&
+      mc anonymous set none local/aadhaar-platform &&
+      mc admin user add local $$MINIO_APP_ACCESS_KEY $$MINIO_APP_SECRET_KEY || true &&
+      mc admin policy attach local readwrite --user $$MINIO_APP_ACCESS_KEY
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      MINIO_APP_ACCESS_KEY: ${MINIO_APP_ACCESS_KEY:?set MINIO_APP_ACCESS_KEY}
+      MINIO_APP_SECRET_KEY: ${MINIO_APP_SECRET_KEY:?set MINIO_APP_SECRET_KEY}
+    networks: [backend]
+
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    env_file: [.env]
+    environment: &app_env
+      DATABASE_URL: postgresql+asyncpg://aadhaar_app:${POSTGRES_PASSWORD}@db:5432/aadhaar_platform
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      STORAGE_ENDPOINT: http://minio:9000
+      STORAGE_ACCESS_KEY: ${MINIO_APP_ACCESS_KEY}
+      STORAGE_SECRET_KEY: ${MINIO_APP_SECRET_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    networks: [backend]
 
   api:
     build:
       context: .
       dockerfile: docker/app.Dockerfile
-    container_name: aadhaar_api
+    command: ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers"]
+    env_file: [.env]
+    environment: *app_env
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     ports:
-      - "8000:8000"
-    env_file:
-      - .env
-    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 2
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - "127.0.0.1:8000:8000"
     restart: unless-stopped
+    networks: [backend, edge]
 
   worker:
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
-    container_name: aadhaar_worker
+    command: ["celery", "-A", "src.workers.tasks", "worker", "--loglevel=info", "-Q", "aadhaar_verification,aadhaar_webhook", "--concurrency=4"]
+    env_file: [.env]
+    environment: *app_env
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
-    env_file:
-      - .env
-    command: celery -A src.workers.tasks worker --loglevel=info -Q aadhaar_verification --concurrency=4
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import os,time; age=time.time()-os.path.getmtime('/tmp/worker_healthy'); exit(0 if age<45 else 1)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
+      minio-init:
+        condition: service_completed_successfully
     restart: unless-stopped
+    networks: [backend]
 
-  worker_dlq:
+  worker-dlq:
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
-    container_name: aadhaar_worker_dlq
+    command: ["celery", "-A", "src.workers.tasks", "worker", "--loglevel=warning", "-Q", "aadhaar_dlq", "--concurrency=1"]
+    env_file: [.env]
+    environment: *app_env
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
-    env_file:
-      - .env
-    command: celery -A src.workers.tasks worker --loglevel=warning -Q aadhaar_dlq --concurrency=1
     restart: unless-stopped
+    networks: [backend]
 
   frontend:
     build:
       context: ./frontend
       dockerfile: ../docker/frontend.Dockerfile
-    container_name: aadhaar_frontend
-    depends_on:
-      - api
+      args:
+        API_INTERNAL_URL: http://api:8000
     ports:
-      - "3000:3000"
-    environment:
-      - NEXT_PUBLIC_API_URL=http://api:8000
+      - "127.0.0.1:3000:3000"
+    depends_on: [api]
     restart: unless-stopped
+    networks: [edge]
 
-  n8n:
-    image: n8nio/n8n:latest
-    container_name: aadhaar_n8n
-    ports:
-      - "5678:5678"
-    environment:
-      - N8N_BASIC_AUTH_ACTIVE=true
-      - N8N_BASIC_AUTH_USER=admin
-      - N8N_BASIC_AUTH_PASSWORD=n8npassword
-      - WEBHOOK_URL=http://localhost:5678
-    volumes:
-      - n8n_data:/home/node/.n8n
-      - ./n8n/workflows:/home/node/.n8n/workflows
-    restart: unless-stopped
+networks:
+  backend:
+    internal: true
+  edge:
 
 volumes:
   postgres_data:
+  redis_data:
   minio_data:
-  n8n_data:
