@@ -32,7 +32,9 @@ def _heartbeat_loop():
 threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
 
-async def _update_bulk_progress(session: AsyncSession, request_id: UUID, succeeded: bool) -> None:
+async def _update_bulk_progress(
+    session: AsyncSession, request_id: UUID, succeeded: bool
+) -> None:
     request = await session.get(VerificationRequest, request_id)
     if not request or not request.bulk_job_id:
         return
@@ -51,8 +53,12 @@ async def _update_bulk_progress(session: AsyncSession, request_id: UUID, succeed
 
     processed = job.completed_count + job.failed_count
     if processed >= job.total_count:
-        job.status = "COMPLETED" if job.failed_count == 0 else (
-            "FAILED" if job.completed_count == 0 else "PARTIAL"
+        job.status = (
+            "COMPLETED"
+            if job.failed_count == 0
+            else "FAILED"
+            if job.completed_count == 0
+            else "PARTIAL"
         )
         job.completed_at = datetime.utcnow()
     else:
@@ -77,11 +83,9 @@ def process_verification_task(
     webhook_url: str = None,
     webhook_secret: str = None,
 ):
-    """Process one pre-created verification request. Never creates a duplicate request."""
-
     async def _run():
         engine = create_async_engine(settings.DATABASE_URL)
-        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         storage = StorageManager()
 
         try:
@@ -90,13 +94,13 @@ def process_verification_task(
                 raise ValueError(f"File not found in storage: {storage_key}")
 
             selfie_bytes = storage.download(selfie_key) if selfie_key else None
-
             password = None
             if password_encrypted:
                 from src.utils.crypto import decrypt_value
+
                 password = decrypt_value(password_encrypted)
 
-            async with session_factory() as session:
+            async with factory() as session:
                 repo = VerificationRepository(session)
                 service = VerificationService(repo)
                 result = await service.process_single_verification(
@@ -110,11 +114,25 @@ def process_verification_task(
                     webhook_url=webhook_url,
                     webhook_secret=webhook_secret,
                 )
+
                 await _update_bulk_progress(
                     session,
                     UUID(request_id),
                     result.get("status") == "COMPLETED",
                 )
+
+                if settings.DELETE_SOURCE_AFTER_PROCESSING and storage.delete(storage_key):
+                    request = await session.get(VerificationRequest, UUID(request_id))
+                    if request:
+                        request.document_storage_key = None
+                    await repo.create_audit_log(
+                        {
+                            "request_id": UUID(request_id),
+                            "event_type": "SOURCE_DOCUMENT_DELETED",
+                            "event_metadata": {"retained": False},
+                        }
+                    )
+
                 await session.commit()
                 return result
         finally:
@@ -124,24 +142,31 @@ def process_verification_task(
         return asyncio.run(_run())
     except Exception as exc:
         logger.exception("Task failed for %s", reference_id)
+
         if self.request.retries >= self.max_retries:
-            # Celery lacks an automatic DLQ here; persist final request/batch failure before raising.
             async def _mark_failed():
                 engine = create_async_engine(settings.DATABASE_URL)
-                factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+                factory = async_sessionmaker(
+                    engine,
+                    class_=AsyncSession,
+                    expire_on_commit=False,
+                )
                 try:
                     async with factory() as session:
                         repo = VerificationRepository(session)
                         await repo.mark_finished(UUID(request_id), "FAILED", "ERROR")
                         await _update_bulk_progress(session, UUID(request_id), False)
-                        await repo.create_audit_log({
-                            "request_id": UUID(request_id),
-                            "event_type": "WORKER_RETRIES_EXHAUSTED",
-                            "event_metadata": {"error": str(exc)[:1000]},
-                        })
+                        await repo.create_audit_log(
+                            {
+                                "request_id": UUID(request_id),
+                                "event_type": "WORKER_RETRIES_EXHAUSTED",
+                                "event_metadata": {"error": str(exc)[:1000]},
+                            }
+                        )
                         await session.commit()
                 finally:
                     await engine.dispose()
+
             asyncio.run(_mark_failed())
             raise
 
