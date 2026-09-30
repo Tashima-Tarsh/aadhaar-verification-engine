@@ -1,13 +1,10 @@
-"""
-Crypto utilities — merged: user's JWT AuthHandler + mine's Fernet password encryption.
-"""
-import hashlib
 import base64
+import hashlib
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict
+from typing import Dict, Optional
 
-from jose import jwt, JWTError
 from cryptography.fernet import Fernet
+from jose import JWTError, jwt
 
 from src.config.settings import settings
 
@@ -23,6 +20,14 @@ def encrypt_value(value: str) -> str:
 
 def decrypt_value(encrypted: str) -> str:
     return _get_fernet().decrypt(encrypted.encode()).decode()
+
+
+def encrypt_bytes(value: bytes) -> bytes:
+    return _get_fernet().encrypt(value)
+
+
+def decrypt_bytes(encrypted: bytes) -> bytes:
+    return _get_fernet().decrypt(encrypted)
 
 
 class AuthHandler:
