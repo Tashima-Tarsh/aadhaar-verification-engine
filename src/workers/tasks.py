@@ -135,9 +135,11 @@ def process_verification_task(
 @celery_app.task(bind=True, max_retries=3, queue="aadhaar_webhook")
 def dispatch_webhook_task(self, url: str, payload: dict, secret: str | None = None):
     from src.services.webhook_service import WebhookService
+    from src.utils.crypto import decrypt_value
 
     try:
-        signing_secret = decrypt_value(secret) if secret else None\n        ok = asyncio.run(WebhookService.dispatch(url, payload, secret=signing_secret, max_retries=0))
+        signing_secret = decrypt_value(secret) if secret else None
+        ok = asyncio.run(WebhookService.dispatch(url, payload, secret=signing_secret, max_retries=0))
         if not ok:
             raise RuntimeError("Webhook delivery failed")
         return True
