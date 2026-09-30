@@ -1,25 +1,26 @@
-"""
-Celery tasks — fixed: removed file_bytes = b"..." placeholder.
-                       Downloads file from storage before processing.
-                       Added K8s heartbeat via /tmp/worker_healthy.
-"""
 import asyncio
 import logging
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from src.workers.celery_app import celery_app
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from src.config.settings import settings
+from src.db.models import BulkJob, VerificationRequest
+from src.db.repositories.verification_repo import VerificationRepository
+from src.services.verification_service import VerificationService
+from src.utils.storage import StorageManager
+from src.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-
 _HEARTBEAT_FILE = Path("/tmp/worker_healthy")
 
 
 def _heartbeat_loop():
-    """Write heartbeat every 15s so K8s liveness probe (mtime < 45s) stays green."""
     while True:
         try:
             _HEARTBEAT_FILE.touch()
@@ -28,9 +29,34 @@ def _heartbeat_loop():
         time.sleep(15)
 
 
-# Start heartbeat thread once when the module is imported in a worker process
-_hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
-_hb_thread.start()
+threading.Thread(target=_heartbeat_loop, daemon=True).start()
+
+
+async def _update_bulk_progress(session: AsyncSession, request_id: UUID, succeeded: bool) -> None:
+    request = await session.get(VerificationRequest, request_id)
+    if not request or not request.bulk_job_id:
+        return
+
+    result = await session.execute(
+        select(BulkJob).where(BulkJob.id == request.bulk_job_id).with_for_update()
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        return
+
+    if succeeded:
+        job.completed_count += 1
+    else:
+        job.failed_count += 1
+
+    processed = job.completed_count + job.failed_count
+    if processed >= job.total_count:
+        job.status = "COMPLETED" if job.failed_count == 0 else (
+            "FAILED" if job.completed_count == 0 else "PARTIAL"
+        )
+        job.completed_at = datetime.utcnow()
+    else:
+        job.status = "IN_PROGRESS"
 
 
 @celery_app.task(
@@ -41,6 +67,7 @@ _hb_thread.start()
 )
 def process_verification_task(
     self,
+    request_id: str,
     tenant_id: str,
     reference_id: str,
     storage_key: str,
@@ -50,54 +77,83 @@ def process_verification_task(
     webhook_url: str = None,
     webhook_secret: str = None,
 ):
-    """Download file from storage and run full verification pipeline."""
-    async def _run():
-        from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
-        from src.db.repositories.verification_repo import VerificationRepository
-        from src.services.verification_service import VerificationService
-        from src.utils.storage import StorageManager
+    """Process one pre-created verification request. Never creates a duplicate request."""
 
+    async def _run():
         engine = create_async_engine(settings.DATABASE_URL)
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
         storage = StorageManager()
-        file_bytes = storage.download(storage_key)
-        if not file_bytes:
-            raise ValueError(f"File not found in storage: {storage_key}")
 
-        selfie_bytes = None
-        if selfie_key:
-            selfie_bytes = storage.download(selfie_key)
+        try:
+            file_bytes = storage.download(storage_key)
+            if not file_bytes:
+                raise ValueError(f"File not found in storage: {storage_key}")
 
-        password = None
-        if password_encrypted:
-            from src.utils.crypto import decrypt_value
-            password = decrypt_value(password_encrypted)
+            selfie_bytes = storage.download(selfie_key) if selfie_key else None
 
-        async with session_factory() as session:
-            repo = VerificationRepository(session)
-            service = VerificationService(repo)
-            return await service.process_single_verification(
-                tenant_id=UUID(tenant_id),
-                reference_id=reference_id,
-                file_bytes=file_bytes,
-                source_type=source_type,
-                password=password,
-                selfie_bytes=selfie_bytes,
-                webhook_url=webhook_url,
-                webhook_secret=webhook_secret,
-            )
+            password = None
+            if password_encrypted:
+                from src.utils.crypto import decrypt_value
+                password = decrypt_value(password_encrypted)
+
+            async with session_factory() as session:
+                repo = VerificationRepository(session)
+                service = VerificationService(repo)
+                result = await service.process_single_verification(
+                    request_id=UUID(request_id),
+                    tenant_id=UUID(tenant_id),
+                    reference_id=reference_id,
+                    file_bytes=file_bytes,
+                    source_type=source_type,
+                    password=password,
+                    selfie_bytes=selfie_bytes,
+                    webhook_url=webhook_url,
+                    webhook_secret=webhook_secret,
+                )
+                await _update_bulk_progress(
+                    session,
+                    UUID(request_id),
+                    result.get("status") == "COMPLETED",
+                )
+                await session.commit()
+                return result
+        finally:
+            await engine.dispose()
 
     try:
         return asyncio.run(_run())
     except Exception as exc:
-        logger.error(f"Task failed for {reference_id}: {exc}", exc_info=True)
-        # Exponential backoff: 2s, 4s, 8s
+        logger.exception("Task failed for %s", reference_id)
+        if self.request.retries >= self.max_retries:
+            # Celery lacks an automatic DLQ here; persist final request/batch failure before raising.
+            async def _mark_failed():
+                engine = create_async_engine(settings.DATABASE_URL)
+                factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+                try:
+                    async with factory() as session:
+                        repo = VerificationRepository(session)
+                        await repo.mark_finished(UUID(request_id), "FAILED", "ERROR")
+                        await _update_bulk_progress(session, UUID(request_id), False)
+                        await repo.create_audit_log({
+                            "request_id": UUID(request_id),
+                            "event_type": "WORKER_RETRIES_EXHAUSTED",
+                            "event_metadata": {"error": str(exc)[:1000]},
+                        })
+                        await session.commit()
+                finally:
+                    await engine.dispose()
+            asyncio.run(_mark_failed())
+            raise
+
         countdown = 2 ** self.request.retries
         raise self.retry(exc=exc, countdown=countdown, max_retries=3)
 
 
 @celery_app.task(bind=True, max_retries=0, queue="aadhaar_dlq")
 def dead_letter_handler(self, original_task_name: str, task_args: dict, error: str):
-    """Logs and stores permanently failed tasks for manual review."""
-    logger.error(f"DLQ: task={original_task_name} ref={task_args.get('reference_id')} error={error}")
+    logger.error(
+        "DLQ: task=%s ref=%s error=%s",
+        original_task_name,
+        task_args.get("reference_id"),
+        error,
+    )
