@@ -1,7 +1,7 @@
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +16,7 @@ from src.api.v1.schemas.verify import (
     UserCreateSchema,
     UserResponseSchema,
 )
+from src.config.settings import settings
 from src.core.database import get_db
 from src.core.security import (
     create_access_token,
@@ -33,8 +34,31 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _set_session_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+    secure = settings.ENVIRONMENT.lower() == "production"
+    response.set_cookie(
+        "hotel_access_token",
+        access_token,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+    )
+    response.set_cookie(
+        "hotel_refresh_token",
+        refresh_token,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        path="/api/v1/auth",
+    )
+
+
 @router.post("/auth/token", response_model=TokenSchema)
 async def staff_login(
+    response: Response,
     form: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ):
@@ -47,11 +71,10 @@ async def staff_login(
     if tenant is None or not tenant.is_active:
         raise HTTPException(status_code=401, detail="Tenant is inactive")
     claims = {"tenant_id": str(tenant.id), "role": user.role}
-    return {
-        "access_token": create_access_token(str(user.id), claims),
-        "refresh_token": create_refresh_token(str(user.id), claims),
-        "token_type": "bearer",
-    }
+    access = create_access_token(str(user.id), claims)
+    refresh = create_refresh_token(str(user.id), claims)
+    _set_session_cookies(response, access, refresh)
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
 
 
 @router.post("/auth/service-token", response_model=TokenSchema)
@@ -71,8 +94,16 @@ async def service_login(
 
 
 @router.post("/auth/refresh", response_model=TokenSchema)
-async def refresh_token(body: RefreshTokenSchema, db: AsyncSession = Depends(get_db)):
-    payload = decode_token(body.refresh_token)
+async def refresh_token(
+    response: Response,
+    body: RefreshTokenSchema | None = None,
+    refresh_cookie: str | None = Cookie(default=None, alias="hotel_refresh_token"),
+    db: AsyncSession = Depends(get_db),
+):
+    raw_refresh = body.refresh_token if body else refresh_cookie
+    if not raw_refresh:
+        raise HTTPException(status_code=401, detail="Refresh token is missing")
+    payload = decode_token(raw_refresh)
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     try:
@@ -84,11 +115,16 @@ async def refresh_token(body: RefreshTokenSchema, db: AsyncSession = Depends(get
         raise HTTPException(status_code=401, detail="Tenant is inactive")
     subject = str(payload.get("sub"))
     claims = {"tenant_id": str(tenant.id), "role": payload.get("role", "OPERATOR")}
-    return {
-        "access_token": create_access_token(subject, claims),
-        "refresh_token": create_refresh_token(subject, claims),
-        "token_type": "bearer",
-    }
+    access = create_access_token(subject, claims)
+    refresh = create_refresh_token(subject, claims)
+    _set_session_cookies(response, access, refresh)
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
+
+
+@router.post("/auth/logout", status_code=204)
+async def logout(response: Response):
+    response.delete_cookie("hotel_access_token", path="/")
+    response.delete_cookie("hotel_refresh_token", path="/api/v1/auth")
 
 
 @router.post(
