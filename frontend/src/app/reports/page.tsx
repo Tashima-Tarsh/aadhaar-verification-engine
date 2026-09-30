@@ -36,9 +36,14 @@ export default function ReportsPage() {
 
   useEffect(() => { fetchSummary() }, [days])
 
-  const exportCsv = () => {
-    const token = localStorage.getItem('access_token') || ''
-    window.open(`/api/v1/reports/export/csv?days=${days}`, '_blank')
+  const exportCsv = async () => {
+    const res = await api.get(`/reports/export/csv?days=${days}`, { responseType: 'blob' })
+    const href = URL.createObjectURL(res.data)
+    const a = document.createElement('a')
+    a.href = href
+    a.download = `aadhaar_verifications_${days}d.csv`
+    a.click()
+    URL.revokeObjectURL(href)
   }
 
   const pieData = summary
