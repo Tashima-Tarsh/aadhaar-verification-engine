@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     MAX_BULK_UPLOAD_MB: int = 250
     MAX_BULK_FILES: int = 100
     MAX_OFFLINE_XML_BYTES: int = 5 * 1024 * 1024
-    MAX_ZIP_EXPANSION_RATIO: int = 25
+    MAX_ZIP_EXPANSION_RATIO: int = 25\n    DELETE_SOURCE_AFTER_PROCESSING: bool = True
     WEBHOOK_RETRY_COUNT: int = 3
 
     LIVENESS_ENABLED: bool = False\n    ALLOW_LEGACY_CUSTOM_QR: bool = False
