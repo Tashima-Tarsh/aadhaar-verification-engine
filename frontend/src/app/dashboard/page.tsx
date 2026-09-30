@@ -1,82 +1,31 @@
 'use client'
 
-import { useState } from 'react'
-import styles from './dashboard.module.css'
+import Link from 'next/link'
 
 export default function Dashboard() {
-  const [file, setFile] = useState<File | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState<any>(null)
-
-  const handleUpload = async () => {
-    if (!file) return
-    setLoading(true)
-    
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('reference_id', `REF-${Date.now()}`)
-
-    try {
-      const response = await fetch('/api/v1/verify', {
-        method: 'POST',
-        headers: { 'X-API-Key': 'test_key' },
-        body: formData
-      })
-      const data = await response.json()
-      setResult(data)
-    } catch (error) {
-      console.error('Upload failed', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
   return (
-    <div className={styles.container}>
-      <header className={styles.header}>
-        <h1 className={styles.logo}>AADHAAR INTEL</h1>
-      </header>
-
-      <main className={styles.main}>
-        <section className={`${styles.card} glass-card`}>
-          <h2>Identity Verification</h2>
-          <div className={styles.dropzone}>
-            <input 
-              type="file" 
-              onChange={(e) => setFile(e.target.files?.[0] || null)} 
-              className={styles.fileInput}
-            />
-            <p>{file ? file.name : 'Click or drop Aadhaar document'}</p>
-          </div>
-          <button 
-            onClick={handleUpload} 
-            className={styles.button}
-            disabled={loading || !file}
-          >
-            {loading ? 'Processing...' : 'Verify Now'}
-          </button>
-        </section>
-
-        {result && (
-          <section className={`${styles.card} glass-card ${styles.resultCard}`}>
-            <div className={styles.resultHeader}>
-              <h3>{result.name || 'Verification Result'}</h3>
-              <span className={`${styles.badge} ${styles[result.risk_score?.toLowerCase()]}`}>
-                {result.risk_score} Risk
-              </span>
-            </div>
-            <div className={styles.grid}>
-              <div className={styles.item}><label>Aadhaar</label><span>{result.masked_aadhaar}</span></div>
-              <div className={styles.item}><label>Gender</label><span>{result.gender}</span></div>
-              <div className={styles.item}><label>DOB</label><span>{result.dob}</span></div>
-            </div>
-            <div className={styles.address}>
-              <label>Address</label>
-              <p>{result.address?.full}</p>
-            </div>
-          </section>
-        )}
-      </main>
+    <div className="max-w-5xl mx-auto p-6 space-y-6">
+      <div>
+        <h1 className="text-3xl font-bold text-gray-900">Hotel Identity Verification</h1>
+        <p className="text-gray-500 mt-2">Verify a consented UIDAI Paperless Offline e-KYC credential before check-in.</p>
+      </div>
+      <div className="grid md:grid-cols-3 gap-4">
+        <Link href="/upload" className="bg-white border rounded-2xl p-6 shadow-sm hover:border-blue-500">
+          <h2 className="font-semibold text-lg">Verify Guest</h2>
+          <p className="text-sm text-gray-500 mt-2">Upload signed Offline e-KYC ZIP/XML and validate the UIDAI signature.</p>
+        </Link>
+        <Link href="/results" className="bg-white border rounded-2xl p-6 shadow-sm hover:border-blue-500">
+          <h2 className="font-semibold text-lg">Find Verification</h2>
+          <p className="text-sm text-gray-500 mt-2">Review credential authenticity and biometric authentication status.</p>
+        </Link>
+        <Link href="/reports" className="bg-white border rounded-2xl p-6 shadow-sm hover:border-blue-500">
+          <h2 className="font-semibold text-lg">Audit & Reports</h2>
+          <p className="text-sm text-gray-500 mt-2">Tenant-isolated verification reporting and exports.</p>
+        </Link>
+      </div>
+      <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 text-sm text-amber-900">
+        Aadhaar Secure QR is intentionally not decoded by a custom local verifier. Use UIDAI's official Aadhaar App/QR Scanner for that credential path.
+      </div>
     </div>
   )
 }
