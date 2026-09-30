@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     MAX_ZIP_EXPANSION_RATIO: int = 25
     WEBHOOK_RETRY_COUNT: int = 3
 
-    LIVENESS_ENABLED: bool = False
+    LIVENESS_ENABLED: bool = False\n    ALLOW_LEGACY_CUSTOM_QR: bool = False
     BIOMETRIC_PROVIDER: str = "disabled"\n    BIOMETRIC_PROVIDER_URL: Optional[str] = None\n    BIOMETRIC_PROVIDER_TOKEN: Optional[str] = None
 
     LOG_LEVEL: str = "INFO"
