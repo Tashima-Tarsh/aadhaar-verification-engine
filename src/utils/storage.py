@@ -7,6 +7,7 @@ import boto3
 from botocore.config import Config
 
 from src.config.settings import settings
+from src.utils.crypto import decrypt_bytes, encrypt_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,15 @@ class StorageManager:
         return self._client
 
     def upload(self, data: bytes, object_name: str) -> None:
+        encrypted = encrypt_bytes(data)
         try:
-            self._get_client().put_object(Bucket=self.bucket, Key=object_name, Body=data, ServerSideEncryption="AES256")
+            self._get_client().put_object(
+                Bucket=self.bucket,
+                Key=object_name,
+                Body=encrypted,
+                ContentType="application/octet-stream",
+                Metadata={"cipher": "fernet-v1"},
+            )
         except Exception as exc:
             logger.error("storage_upload_failed")
             raise StorageError("Document storage failed") from exc
@@ -42,7 +50,8 @@ class StorageManager:
     def download(self, object_name: str) -> bytes:
         try:
             response = self._get_client().get_object(Bucket=self.bucket, Key=object_name)
-            return response["Body"].read()
+            encrypted = response["Body"].read()
+            return decrypt_bytes(encrypted)
         except Exception as exc:
             raise StorageError("Document could not be read from storage") from exc
 
@@ -60,8 +69,14 @@ class StorageManager:
         return key
 
     def generate_presigned_download_url(self, object_name: str, expiration: int = 300) -> Optional[str]:
+        # Not exposed through the production API. Retained for controlled
+        # administrative recovery only.
         try:
-            return self._get_client().generate_presigned_url("get_object", Params={"Bucket": self.bucket, "Key": object_name}, ExpiresIn=min(expiration, 300))
+            return self._get_client().generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": object_name},
+                ExpiresIn=min(expiration, 300),
+            )
         except Exception:
             return None
 
