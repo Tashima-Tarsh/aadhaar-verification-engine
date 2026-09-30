@@ -1,5 +1,4 @@
 import logging
-import os
 import time
 import uuid
 
@@ -8,7 +7,6 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 from src.api.v1.routes import auth, batch, biometric, health, reports, storage, verify
 from src.config.settings import settings
@@ -35,7 +33,13 @@ app.add_middleware(
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-ID", "X-Admin-Key"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-API-Key",
+        "X-Request-ID",
+        "X-Admin-Key",
+    ],
 )
 app.add_middleware(
     TrustedHostMiddleware,
@@ -65,7 +69,7 @@ async def request_context_and_rate_limit(request: Request, call_next):
                 response.headers["X-Request-ID"] = request_id
                 return response
         except Exception:
-            logger.warning("Rate-limit backend unavailable", exc_info=False)
+            logger.warning("Rate-limit backend unavailable")
 
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
@@ -73,15 +77,6 @@ async def request_context_and_rate_limit(request: Request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
     return response
-
-
-static_path = os.path.join(os.path.dirname(__file__), "static")
-if os.path.isdir(static_path):
-    app.mount("/static", StaticFiles(directory=static_path), name="static")
-
-    @app.get("/dashboard", include_in_schema=False)
-    async def get_dashboard():
-        return FileResponse(os.path.join(static_path, "dashboard.html"))
 
 
 prefix = settings.API_PREFIX
