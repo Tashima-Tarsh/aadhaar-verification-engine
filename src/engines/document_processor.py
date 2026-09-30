@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any, Dict
 
 import lxml.etree as etree
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 from signxml import XMLVerifier
 
 from src.config.settings import settings
@@ -23,7 +26,11 @@ class InvalidAadhaarSignature(DocumentVerificationError):
 
 
 class DocumentProcessor:
-    """UIDAI Paperless Offline e-KYC processor."""
+    """UIDAI Paperless Offline e-KYC processor.
+
+    Supports the current standard XMLDSig representation and the documented
+    legacy s="..." SHA256withRSA attribute representation.
+    """
 
     def __init__(self, certificate_path: str | None = None):
         self.certificate_path = certificate_path or settings.UIDAI_OFFLINE_CERT_PATH
@@ -37,6 +44,41 @@ class DocumentProcessor:
             raise DocumentVerificationError("UIDAI offline verification certificate is not installed")
         return path.read_bytes()
 
+    def _public_key(self):
+        raw = self._certificate_bytes()
+        try:
+            cert = x509.load_pem_x509_certificate(raw)
+        except ValueError:
+            cert = x509.load_der_x509_certificate(raw)
+        return cert.public_key()
+
+    @staticmethod
+    def _extract_legacy_signature(xml_bytes: bytes) -> tuple[bytes, bytes] | None:
+        pattern = re.compile(rb"\s+s\s*=\s*([\"'])([^\"']+)\1")
+        match = pattern.search(xml_bytes)
+        if not match:
+            return None
+        try:
+            signature = base64.b64decode(match.group(2), validate=True)
+        except Exception as exc:
+            raise InvalidAadhaarSignature("Offline e-KYC signature is not valid base64") from exc
+        signed_bytes = xml_bytes[: match.start()] + xml_bytes[match.end() :]
+        return signature, signed_bytes
+
+    def _verify_legacy_signature(self, xml_bytes: bytes) -> etree._Element:
+        extracted = self._extract_legacy_signature(xml_bytes)
+        if extracted is None:
+            raise InvalidAadhaarSignature("UIDAI XML digital signature is missing")
+        signature, signed_bytes = extracted
+        try:
+            self._public_key().verify(signature, signed_bytes, padding.PKCS1v15(), hashes.SHA256())
+        except Exception as exc:
+            raise InvalidAadhaarSignature("UIDAI Offline e-KYC signature validation failed") from exc
+        try:
+            return etree.fromstring(xml_bytes, parser=self._safe_parser())
+        except etree.XMLSyntaxError as exc:
+            raise DocumentVerificationError("Invalid offline e-KYC XML") from exc
+
     def verify_xml_signature(self, xml_bytes: bytes) -> etree._Element:
         if len(xml_bytes) > settings.MAX_UNCOMPRESSED_XML_MB * 1024 * 1024:
             raise DocumentVerificationError("Offline e-KYC XML exceeds configured size limit")
@@ -44,16 +86,16 @@ class DocumentProcessor:
             root = etree.fromstring(xml_bytes, parser=self._safe_parser())
         except etree.XMLSyntaxError as exc:
             raise DocumentVerificationError("Invalid offline e-KYC XML") from exc
+
         signature = root.find(".//{http://www.w3.org/2000/09/xmldsig#}Signature")
-        if signature is None:
-            signature = root.find(".//Signature")
-        if signature is None:
-            raise InvalidAadhaarSignature("UIDAI XML digital signature is missing")
-        try:
-            return XMLVerifier().verify(root, x509_cert=self._certificate_bytes()).signed_xml
-        except Exception as exc:
-            logger.warning("uidai_offline_xml_signature_invalid")
-            raise InvalidAadhaarSignature("UIDAI Offline e-KYC signature validation failed") from exc
+        if signature is not None:
+            try:
+                return XMLVerifier().verify(root, x509_cert=self._certificate_bytes()).signed_xml
+            except Exception as exc:
+                logger.warning("uidai_offline_xmldsig_invalid")
+                raise InvalidAadhaarSignature("UIDAI Offline e-KYC signature validation failed") from exc
+
+        return self._verify_legacy_signature(xml_bytes)
 
     @staticmethod
     def _child(parent: etree._Element, local_name: str):
@@ -74,13 +116,22 @@ class DocumentProcessor:
         poi = self._child(uid_data, "Poi")
         poa = self._child(uid_data, "Poa")
         pht = self._child(uid_data, "Pht")
-        reference_id = signed_root.get("referenceId") or signed_root.get("referenceID") or signed_root.get("referenceid") or ""
+        reference_id = (
+            signed_root.get("referenceId")
+            or signed_root.get("referenceID")
+            or signed_root.get("referenceid")
+            or ""
+        )
         data: Dict[str, Any] = {
             "credential_type": "UIDAI_OFFLINE_EKYC",
             "signature_valid": True,
             "reference_id_uidai": reference_id or None,
             "masked_uid": self._masked_uid_from_reference(reference_id),
-            "name": None, "dob": None, "gender": None, "address": {}, "photo": None,
+            "name": None,
+            "dob": None,
+            "gender": None,
+            "address": {},
+            "photo": None,
         }
         if poi is not None:
             data["name"] = poi.get("name") or poi.get("n")
@@ -90,10 +141,17 @@ class DocumentProcessor:
             data["email_hash"] = poi.get("e")
         if poa is not None:
             data["address"] = {
-                "care_of": poa.get("co"), "house": poa.get("house"), "street": poa.get("street"),
-                "landmark": poa.get("lm"), "locality": poa.get("loc"), "vtc": poa.get("vtc"),
-                "subdistrict": poa.get("subdist"), "district": poa.get("dist"), "state": poa.get("state"),
-                "pincode": poa.get("pc"), "post_office": poa.get("po"),
+                "care_of": poa.get("co"),
+                "house": poa.get("house"),
+                "street": poa.get("street"),
+                "landmark": poa.get("lm"),
+                "locality": poa.get("loc"),
+                "vtc": poa.get("vtc"),
+                "subdistrict": poa.get("subdist"),
+                "district": poa.get("dist"),
+                "state": poa.get("state"),
+                "pincode": poa.get("pc"),
+                "post_office": poa.get("po"),
             }
         if pht is not None and pht.text:
             try:
@@ -125,6 +183,7 @@ class DocumentProcessor:
 
         try:
             import pyzipper
+
             with pyzipper.AESZipFile(io.BytesIO(zip_bytes)) as zf:
                 xml_name = validate_entries([(i.filename, i.file_size) for i in zf.infolist()])
                 zf.setpassword(share_code.encode("utf-8"))
