@@ -1,13 +1,12 @@
 import time
-import logging
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from src.core.database import async_session_factory
 from src.config.settings import settings
+from src.core.database import async_session_factory
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -18,28 +17,30 @@ async def health_live():
 
 @router.get("/health/ready")
 async def health_ready():
-    checks: dict = {}
-
-    # DB check
+    checks: dict[str, str] = {}
     try:
         async with async_session_factory() as session:
             await session.execute(text("SELECT 1"))
         checks["database"] = "ok"
-    except Exception as e:
-        checks["database"] = f"error: {e}"
+    except Exception:
+        checks["database"] = "error"
 
-    # Redis check
     try:
-        import redis as redis_lib
-        r = redis_lib.from_url(settings.REDIS_URL, socket_connect_timeout=2)
-        r.ping()
+        from redis.asyncio import Redis
+        redis = Redis.from_url(settings.REDIS_URL)
+        await redis.ping()
+        await redis.aclose()
         checks["redis"] = "ok"
-    except Exception as e:
-        checks["redis"] = f"error: {e}"
+    except Exception:
+        checks["redis"] = "error"
 
-    all_ok = all(v == "ok" for v in checks.values())
-    return {
-        "status": "ready" if all_ok else "degraded",
-        "checks": checks,
-        "timestamp": time.time(),
-    }
+    try:
+        from src.utils.storage import storage
+        storage._get_client().head_bucket(Bucket=settings.STORAGE_BUCKET)
+        checks["storage"] = "ok"
+    except Exception:
+        checks["storage"] = "error"
+
+    ready = all(value == "ok" for value in checks.values())
+    payload = {"status": "ready" if ready else "degraded", "checks": checks, "timestamp": time.time()}
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
