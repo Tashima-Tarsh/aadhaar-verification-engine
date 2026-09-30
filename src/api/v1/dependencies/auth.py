@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import Depends, Header, HTTPException, Security, status
+from fastapi import Cookie, Depends, Header, HTTPException, Security, status
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 async def get_current_tenant(
     token: str = Depends(oauth2_scheme),
+    access_cookie: str | None = Cookie(default=None, alias="hotel_access_token"),
     api_key: str = Security(api_key_header),
     db: AsyncSession = Depends(get_db),
 ) -> Tenant:
@@ -27,9 +28,10 @@ async def get_current_tenant(
         if tenant:
             return tenant
 
-    if token:
+    raw_token = token or access_cookie
+    if raw_token:
         try:
-            payload = decode_token(token)
+            payload = decode_token(raw_token)
         except HTTPException:
             payload = None
         if payload and payload.get("type") == "access":
