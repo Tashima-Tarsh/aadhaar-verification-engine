@@ -1,88 +1,122 @@
 import logging
-from datetime import datetime
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.v1.schemas.verify import TokenSchema, TenantCreateSchema, TenantResponseSchema
+from src.api.v1.dependencies.auth import require_platform_admin
+from src.api.v1.schemas.verify import (
+    RefreshTokenSchema,
+    TenantCreateSchema,
+    TenantResponseSchema,
+    TokenSchema,
+    UserCreateSchema,
+    UserResponseSchema,
+)
 from src.core.database import get_db
-from src.core.security import generate_api_key, hash_api_key, create_access_token, create_refresh_token
-from src.db.models import Tenant
-from src.utils.crypto import AuthHandler
+from src.core.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    generate_api_key,
+    hash_api_key,
+    hash_password,
+    verify_password,
+)
+from src.db.models import HotelUser, Tenant
+from src.services.webhook_service import UnsafeWebhookURL, validate_webhook_url
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
 @router.post("/auth/token", response_model=TokenSchema)
-async def login(
+async def staff_login(
     form: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ):
-    """Authenticate with tenant name + API key to obtain JWT tokens."""
-    result = await db.execute(
-        select(Tenant).where(Tenant.name == form.username, Tenant.is_active == True)
+    user = await db.scalar(
+        select(HotelUser).where(HotelUser.email == form.username.lower(), HotelUser.is_active.is_(True))
     )
-    tenant = result.scalar_one_or_none()
+    if user is None or not verify_password(form.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
+    tenant = await db.get(Tenant, user.tenant_id)
+    if tenant is None or not tenant.is_active:
+        raise HTTPException(status_code=401, detail="Tenant is inactive")
+    claims = {"tenant_id": str(tenant.id), "role": user.role}
+    return {
+        "access_token": create_access_token(str(user.id), claims),
+        "refresh_token": create_refresh_token(str(user.id), claims),
+        "token_type": "bearer",
+    }
 
+
+@router.post("/auth/service-token", response_model=TokenSchema)
+async def service_login(
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = await db.scalar(select(Tenant).where(Tenant.name == form.username, Tenant.is_active.is_(True)))
     if not tenant or hash_api_key(form.password) != tenant.api_key_hash:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    access_token = create_access_token(str(tenant.id))
-    refresh_token = create_refresh_token(str(tenant.id))
-    return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer"}
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    claims = {"tenant_id": str(tenant.id), "role": "SERVICE"}
+    return {
+        "access_token": create_access_token(str(tenant.id), claims),
+        "refresh_token": create_refresh_token(str(tenant.id), claims),
+        "token_type": "bearer",
+    }
 
 
 @router.post("/auth/refresh", response_model=TokenSchema)
-async def refresh_token(
-    refresh_token_str: str,
-    db: AsyncSession = Depends(get_db),
-):
-    """Exchange a valid refresh token for new access + refresh tokens."""
-    payload = AuthHandler.decode_token(refresh_token_str)
-    if not payload or payload.get("type") != "refresh":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
-
-    import uuid as _uuid
+async def refresh_token(body: RefreshTokenSchema, db: AsyncSession = Depends(get_db)):
+    payload = decode_token(body.refresh_token)
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
     try:
-        tenant_uuid = _uuid.UUID(payload.get("sub"))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject")
-    result = await db.execute(select(Tenant).where(Tenant.id == tenant_uuid, Tenant.is_active == True))
-    tenant = result.scalar_one_or_none()
-    if not tenant:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Tenant not found")
+        tenant_id = uuid.UUID(str(payload.get("tenant_id")))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="Invalid refresh token") from exc
+    tenant = await db.scalar(select(Tenant).where(Tenant.id == tenant_id, Tenant.is_active.is_(True)))
+    if tenant is None:
+        raise HTTPException(status_code=401, detail="Tenant is inactive")
+    subject = str(payload.get("sub"))
+    claims = {"tenant_id": str(tenant.id), "role": payload.get("role", "OPERATOR")}
+    return {
+        "access_token": create_access_token(subject, claims),
+        "refresh_token": create_refresh_token(subject, claims),
+        "token_type": "bearer",
+    }
 
-    access_token = create_access_token(str(tenant.id))
-    new_refresh = create_refresh_token(str(tenant.id))
-    return {"access_token": access_token, "refresh_token": new_refresh, "token_type": "bearer"}
 
-
-@router.post("/tenants", response_model=TenantResponseSchema, status_code=status.HTTP_201_CREATED)
-async def create_tenant(
-    body: TenantCreateSchema,
-    db: AsyncSession = Depends(get_db),
-):
-    """Register a new tenant and return their plain-text API key (shown once)."""
+@router.post(
+    "/tenants",
+    response_model=TenantResponseSchema,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_platform_admin)],
+)
+async def create_tenant(body: TenantCreateSchema, db: AsyncSession = Depends(get_db)):
+    if body.webhook_url:
+        try:
+            validate_webhook_url(body.webhook_url)
+        except UnsafeWebhookURL as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     plain_key = generate_api_key()
-    key_hash = hash_api_key(plain_key)
-
     tenant = Tenant(
-        name=body.name,
-        api_key_hash=key_hash,
+        name=body.name.strip(),
+        api_key_hash=hash_api_key(plain_key),
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
     )
     db.add(tenant)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Tenant name already exists") from exc
     await db.refresh(tenant)
-
     return {
         "id": tenant.id,
         "name": tenant.name,
@@ -93,23 +127,51 @@ async def create_tenant(
     }
 
 
-@router.post("/tenants/{tenant_id}/regenerate-key", response_model=TenantResponseSchema)
-async def regenerate_api_key(
-    tenant_id: str,
-    db: AsyncSession = Depends(get_db),
-):
-    """Rotate the API key for a tenant (admin operation)."""
-    from sqlalchemy import select
-    result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
-    tenant = result.scalar_one_or_none()
-    if not tenant:
+@router.post(
+    "/tenants/{tenant_id}/users",
+    response_model=UserResponseSchema,
+    status_code=201,
+    dependencies=[Depends(require_platform_admin)],
+)
+async def create_user(tenant_id: uuid.UUID, body: UserCreateSchema, db: AsyncSession = Depends(get_db)):
+    tenant = await db.get(Tenant, tenant_id)
+    if tenant is None:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    user = HotelUser(
+        tenant_id=tenant.id,
+        email=body.email.strip().lower(),
+        password_hash=hash_password(body.password),
+        role=body.role,
+    )
+    db.add(user)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Email already exists") from exc
+    await db.refresh(user)
+    return {
+        "id": user.id,
+        "tenant_id": user.tenant_id,
+        "email": user.email,
+        "role": user.role,
+        "is_active": user.is_active,
+    }
 
+
+@router.post(
+    "/tenants/{tenant_id}/regenerate-key",
+    response_model=TenantResponseSchema,
+    dependencies=[Depends(require_platform_admin)],
+)
+async def regenerate_api_key(tenant_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    tenant = await db.get(Tenant, tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Tenant not found")
     plain_key = generate_api_key()
     tenant.api_key_hash = hash_api_key(plain_key)
     await db.commit()
     await db.refresh(tenant)
-
     return {
         "id": tenant.id,
         "name": tenant.name,
