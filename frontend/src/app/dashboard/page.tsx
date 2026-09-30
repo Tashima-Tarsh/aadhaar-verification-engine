@@ -1,82 +1,82 @@
 'use client'
 
-import { useState } from 'react'
-import styles from './dashboard.module.css'
+import { useEffect, useState } from 'react'
+import Link from 'next/link'
+import api from '@/lib/api'
+
+interface Summary {
+  total_verifications: number
+  completed: number
+  failed: number
+  risk_breakdown: Record<string, number>
+  avg_processing_time_ms: number
+}
 
 export default function Dashboard() {
-  const [file, setFile] = useState<File | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState<any>(null)
+  const [summary, setSummary] = useState<Summary | null>(null)
+  const [error, setError] = useState('')
 
-  const handleUpload = async () => {
-    if (!file) return
-    setLoading(true)
-    
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('reference_id', `REF-${Date.now()}`)
-
-    try {
-      const response = await fetch('/api/v1/verify', {
-        method: 'POST',
-        headers: { 'X-API-Key': 'test_key' },
-        body: formData
-      })
-      const data = await response.json()
-      setResult(data)
-    } catch (error) {
-      console.error('Upload failed', error)
-    } finally {
-      setLoading(false)
-    }
-  }
+  useEffect(() => {
+    api.get('/reports/summary?days=30')
+      .then((r) => setSummary(r.data))
+      .catch((e) => setError(e?.response?.status === 401 ? 'Sign in to view the hotel dashboard.' : 'Dashboard unavailable'))
+  }, [])
 
   return (
-    <div className={styles.container}>
-      <header className={styles.header}>
-        <h1 className={styles.logo}>AADHAAR INTEL</h1>
-      </header>
+    <div className="max-w-5xl mx-auto p-6 space-y-6">
+      <div className="flex items-end justify-between">
+        <div>
+          <h1 className="text-3xl font-bold text-gray-900">Hotel Identity Gateway</h1>
+          <p className="text-gray-500 mt-2">
+            Consent-based Aadhaar offline credential verification with optional authorised biometric authentication.
+          </p>
+        </div>
+        <Link href="/upload" className="px-5 py-3 bg-blue-600 text-white rounded-xl font-semibold">
+          New verification
+        </Link>
+      </div>
 
-      <main className={styles.main}>
-        <section className={`${styles.card} glass-card`}>
-          <h2>Identity Verification</h2>
-          <div className={styles.dropzone}>
-            <input 
-              type="file" 
-              onChange={(e) => setFile(e.target.files?.[0] || null)} 
-              className={styles.fileInput}
-            />
-            <p>{file ? file.name : 'Click or drop Aadhaar document'}</p>
+      {error && (
+        <div className="border rounded-xl p-4 bg-yellow-50 text-yellow-800">
+          {error} <Link href="/login" className="underline font-medium">Login</Link>
+        </div>
+      )}
+
+      {summary && (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="bg-white border rounded-xl p-5">
+            <p className="text-sm text-gray-500">30-day requests</p>
+            <p className="text-3xl font-bold">{summary.total_verifications}</p>
           </div>
-          <button 
-            onClick={handleUpload} 
-            className={styles.button}
-            disabled={loading || !file}
-          >
-            {loading ? 'Processing...' : 'Verify Now'}
-          </button>
-        </section>
+          <div className="bg-white border rounded-xl p-5">
+            <p className="text-sm text-gray-500">Completed</p>
+            <p className="text-3xl font-bold">{summary.completed}</p>
+          </div>
+          <div className="bg-white border rounded-xl p-5">
+            <p className="text-sm text-gray-500">Failed</p>
+            <p className="text-3xl font-bold">{summary.failed}</p>
+          </div>
+          <div className="bg-white border rounded-xl p-5">
+            <p className="text-sm text-gray-500">Average processing</p>
+            <p className="text-3xl font-bold">{Math.round(summary.avg_processing_time_ms)}ms</p>
+          </div>
+        </div>
+      )}
 
-        {result && (
-          <section className={`${styles.card} glass-card ${styles.resultCard}`}>
-            <div className={styles.resultHeader}>
-              <h3>{result.name || 'Verification Result'}</h3>
-              <span className={`${styles.badge} ${styles[result.risk_score?.toLowerCase()]}`}>
-                {result.risk_score} Risk
-              </span>
-            </div>
-            <div className={styles.grid}>
-              <div className={styles.item}><label>Aadhaar</label><span>{result.masked_aadhaar}</span></div>
-              <div className={styles.item}><label>Gender</label><span>{result.gender}</span></div>
-              <div className={styles.item}><label>DOB</label><span>{result.dob}</span></div>
-            </div>
-            <div className={styles.address}>
-              <label>Address</label>
-              <p>{result.address?.full}</p>
-            </div>
-          </section>
-        )}
-      </main>
+      <div className="grid md:grid-cols-3 gap-4">
+        <Link href="/upload" className="bg-white border rounded-xl p-5 hover:border-blue-400">
+          <h2 className="font-semibold">Verify guest credential</h2>
+          <p className="text-sm text-gray-500 mt-2">Validate signed Offline e-KYC ZIP/XML with recorded consent.</p>
+        </Link>
+        <Link href="/results" className="bg-white border rounded-xl p-5 hover:border-blue-400">
+          <h2 className="font-semibold">Lookup result</h2>
+          <p className="text-sm text-gray-500 mt-2">Review credential authenticity and biometric outcome.</p>
+        </Link>
+        <Link href="/reports" className="bg-white border rounded-xl p-5 hover:border-blue-400">
+          <h2 className="font-semibold">Audit reports</h2>
+          <p className="text-sm text-gray-500 mt-2">Tenant-scoped operational and verification reporting.</p>
+        </Link>
+      </div>
     </div>
   )
 }
