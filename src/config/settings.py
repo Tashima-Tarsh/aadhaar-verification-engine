@@ -35,11 +35,11 @@ class Settings(BaseSettings):
     WEBHOOK_RETRY_COUNT: int = 3
 
     LIVENESS_ENABLED: bool = False
-    BIOMETRIC_PROVIDER: str = "disabled"
+    BIOMETRIC_PROVIDER: str = "disabled"\n    BIOMETRIC_PROVIDER_URL: Optional[str] = None\n    BIOMETRIC_PROVIDER_TOKEN: Optional[str] = None
 
     LOG_LEVEL: str = "INFO"
     SENTRY_DSN: Optional[str] = None
-    CORS_ORIGINS: str = "http://localhost:3000"
+    CORS_ORIGINS: str = "http://localhost:3000"\n    TRUSTED_HOSTS: str = "localhost,127.0.0.1"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
