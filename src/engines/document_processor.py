@@ -1,149 +1,147 @@
-"""
-Document processor for Aadhaar PDF and XML ZIP.
-Merged: user's pikepdf/pdfplumber + mine's PyMuPDF QR page scan + pyzipper AES-256.
-"""
+import base64
 import io
-import zipfile
 import logging
+import re
+import zipfile
+from pathlib import Path
+from typing import Any, Dict
+
 import lxml.etree as etree
-from typing import Dict, Any, Optional
+from signxml import XMLVerifier
+
+from src.config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 
+class DocumentVerificationError(ValueError):
+    pass
+
+
+class InvalidAadhaarSignature(DocumentVerificationError):
+    pass
+
+
 class DocumentProcessor:
+    """UIDAI Paperless Offline e-KYC processor."""
 
-    # ── XML ──────────────────────────────────────────────────────────────
-    def process_xml(self, xml_bytes: bytes) -> Dict[str, Any]:
-        """Parse Aadhaar XML with entity injection protection."""
+    def __init__(self, certificate_path: str | None = None):
+        self.certificate_path = certificate_path or settings.UIDAI_OFFLINE_CERT_PATH
+
+    def _safe_parser(self) -> etree.XMLParser:
+        return etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+
+    def _certificate_bytes(self) -> bytes:
+        path = Path(self.certificate_path)
+        if not path.is_file():
+            raise DocumentVerificationError("UIDAI offline verification certificate is not installed")
+        return path.read_bytes()
+
+    def verify_xml_signature(self, xml_bytes: bytes) -> etree._Element:
+        if len(xml_bytes) > settings.MAX_UNCOMPRESSED_XML_MB * 1024 * 1024:
+            raise DocumentVerificationError("Offline e-KYC XML exceeds configured size limit")
         try:
-            parser = etree.XMLParser(resolve_entities=False, no_network=True)
-            root = etree.fromstring(xml_bytes, parser)
-            data: Dict[str, Any] = {}
-            poi = root.find("Poi")
-            poa = root.find("Poa")
-            photo_elem = root.find(".//Pht")
+            root = etree.fromstring(xml_bytes, parser=self._safe_parser())
+        except etree.XMLSyntaxError as exc:
+            raise DocumentVerificationError("Invalid offline e-KYC XML") from exc
+        signature = root.find(".//{http://www.w3.org/2000/09/xmldsig#}Signature")
+        if signature is None:
+            signature = root.find(".//Signature")
+        if signature is None:
+            raise InvalidAadhaarSignature("UIDAI XML digital signature is missing")
+        try:
+            return XMLVerifier().verify(root, x509_cert=self._certificate_bytes()).signed_xml
+        except Exception as exc:
+            logger.warning("uidai_offline_xml_signature_invalid")
+            raise InvalidAadhaarSignature("UIDAI Offline e-KYC signature validation failed") from exc
 
-            if poi is not None:
-                data["name"]        = poi.get("name") or poi.get("n")
-                data["dob"]         = poi.get("dob")
-                data["gender"]      = poi.get("gender") or poi.get("g")
-                data["email_hash"]  = poi.get("e")
-                data["mobile_hash"] = poi.get("m")
+    @staticmethod
+    def _child(parent: etree._Element, local_name: str):
+        matches = parent.xpath(f".//*[local-name()='{local_name}']")
+        return matches[0] if matches else None
 
-            uid = root.get("uid") or root.get("referenceId", "")
-            data["uid"]         = uid
-            data["masked_uid"]  = f"XXXX XXXX {uid[-4:]}" if len(uid) >= 4 else "XXXX XXXX XXXX"
+    @staticmethod
+    def _masked_uid_from_reference(reference_id: str | None) -> str | None:
+        if not reference_id:
+            return None
+        match = re.match(r"\D*(\d{4})", reference_id)
+        return f"XXXX XXXX {match.group(1)}" if match else None
 
-            if poa is not None:
-                data["address"] = {
-                    "house":    poa.get("house") or poa.get("co"),
-                    "street":   poa.get("street"),
-                    "landmark": poa.get("lm"),
-                    "city":     poa.get("loc") or poa.get("vtc"),
-                    "district": poa.get("dist"),
-                    "state":    poa.get("state"),
-                    "pincode":  poa.get("pc"),
-                }
+    def extract_signed_identity(self, signed_root: etree._Element) -> Dict[str, Any]:
+        uid_data = self._child(signed_root, "UidData")
+        if uid_data is None:
+            raise DocumentVerificationError("UidData is missing from signed Offline e-KYC XML")
+        poi = self._child(uid_data, "Poi")
+        poa = self._child(uid_data, "Poa")
+        pht = self._child(uid_data, "Pht")
+        reference_id = signed_root.get("referenceId") or signed_root.get("referenceID") or signed_root.get("referenceid") or ""
+        data: Dict[str, Any] = {
+            "credential_type": "UIDAI_OFFLINE_EKYC",
+            "signature_valid": True,
+            "reference_id_uidai": reference_id or None,
+            "masked_uid": self._masked_uid_from_reference(reference_id),
+            "name": None, "dob": None, "gender": None, "address": {}, "photo": None,
+        }
+        if poi is not None:
+            data["name"] = poi.get("name") or poi.get("n")
+            data["dob"] = poi.get("dob") or poi.get("yob")
+            data["gender"] = poi.get("gender") or poi.get("g")
+            data["mobile_hash"] = poi.get("m")
+            data["email_hash"] = poi.get("e")
+        if poa is not None:
+            data["address"] = {
+                "care_of": poa.get("co"), "house": poa.get("house"), "street": poa.get("street"),
+                "landmark": poa.get("lm"), "locality": poa.get("loc"), "vtc": poa.get("vtc"),
+                "subdistrict": poa.get("subdist"), "district": poa.get("dist"), "state": poa.get("state"),
+                "pincode": poa.get("pc"), "post_office": poa.get("po"),
+            }
+        if pht is not None and pht.text:
+            try:
+                photo = base64.b64decode(pht.text, validate=True)
+                if len(photo) <= 2 * 1024 * 1024:
+                    data["photo"] = photo
+            except Exception:
+                logger.warning("uidai_offline_photo_decode_failed")
+        return data
 
-            if photo_elem is not None and photo_elem.text:
-                import base64
-                try:
-                    data["photo"] = base64.b64decode(photo_elem.text)
-                except Exception:
-                    data["photo"] = None
+    def process_xml(self, xml_bytes: bytes) -> Dict[str, Any]:
+        return self.extract_signed_identity(self.verify_xml_signature(xml_bytes))
 
-            return data
-        except Exception as e:
-            logger.error(f"XML parsing failed: {e}")
-            raise
+    def process_zip(self, zip_bytes: bytes, share_code: str) -> Dict[str, Any]:
+        if not share_code:
+            raise DocumentVerificationError("UIDAI Offline e-KYC share code is required")
+        max_xml_bytes = settings.MAX_UNCOMPRESSED_XML_MB * 1024 * 1024
 
-    # ── ZIP (eAadhaar) ───────────────────────────────────────────────────
-    def process_zip(self, zip_bytes: bytes, password: str) -> Dict[str, Any]:
-        """AES-256 ZIP via pyzipper, falls back to standard zipfile."""
+        def validate_entries(entries: list[tuple[str, int]]) -> str:
+            if len(entries) > settings.MAX_ZIP_ENTRIES:
+                raise DocumentVerificationError("Offline e-KYC ZIP contains too many entries")
+            xmls = [(name, size) for name, size in entries if name.lower().endswith(".xml")]
+            if len(xmls) != 1:
+                raise DocumentVerificationError("Offline e-KYC ZIP must contain exactly one XML file")
+            name, size = xmls[0]
+            if size > max_xml_bytes or Path(name).name != name:
+                raise DocumentVerificationError("Unsafe or oversized Offline e-KYC XML")
+            return name
+
         try:
             import pyzipper
             with pyzipper.AESZipFile(io.BytesIO(zip_bytes)) as zf:
-                zf.setpassword(password.encode())
-                xml_name = next((n for n in zf.namelist() if n.lower().endswith(".xml")), None)
-                if not xml_name:
-                    raise ValueError("No XML file found in ZIP")
+                xml_name = validate_entries([(i.filename, i.file_size) for i in zf.infolist()])
+                zf.setpassword(share_code.encode("utf-8"))
                 return self.process_xml(zf.read(xml_name))
+        except (InvalidAadhaarSignature, DocumentVerificationError):
+            raise
         except Exception:
             pass
 
         try:
             with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                zf.setpassword(password.encode())
-                xml_name = next((n for n in zf.namelist() if n.lower().endswith(".xml")), None)
-                if not xml_name:
-                    raise ValueError("No XML file found in ZIP")
+                xml_name = validate_entries([(i.filename, i.file_size) for i in zf.infolist()])
+                zf.setpassword(share_code.encode("utf-8"))
                 return self.process_xml(zf.read(xml_name))
-        except RuntimeError:
-            raise ValueError("Incorrect ZIP password")
-        except Exception as e:
-            logger.error(f"ZIP processing failed: {e}")
+        except RuntimeError as exc:
+            raise DocumentVerificationError("Incorrect Offline e-KYC share code") from exc
+        except (InvalidAadhaarSignature, DocumentVerificationError):
             raise
-
-    # ── PDF ──────────────────────────────────────────────────────────────
-    def process_pdf(self, pdf_bytes: bytes, password: str) -> Dict[str, Any]:
-        """
-        1. Decrypt with pikepdf
-        2. Scan each page for QR via PyMuPDF + decoder cascade
-        3. Fall back to embedded XML attachment
-        """
-        decrypted = self._decrypt_pdf(pdf_bytes, password)
-
-        result = self._extract_qr_from_pdf(decrypted)
-        if result:
-            return result
-
-        result = self._extract_embedded_xml(decrypted)
-        if result:
-            return result
-
-        raise ValueError("No Aadhaar QR or XML found in PDF")
-
-    def _decrypt_pdf(self, pdf_bytes: bytes, password: str) -> bytes:
-        try:
-            import pikepdf
-            with pikepdf.open(io.BytesIO(pdf_bytes), password=password) as pdf:
-                out = io.BytesIO()
-                pdf.save(out)
-                return out.getvalue()
-        except Exception:
-            return pdf_bytes
-
-    def _extract_qr_from_pdf(self, pdf_bytes: bytes) -> Optional[Dict[str, Any]]:
-        try:
-            import fitz
-            import numpy as np
-            from src.engines.qr_decoder import decode_qr
-            from src.engines.aadhaar_verifier import verify_aadhaar_qr
-
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            for page_num in range(min(doc.page_count, 3)):
-                pix = doc[page_num].get_pixmap(matrix=fitz.Matrix(3.0, 3.0), colorspace=fitz.csGRAY)
-                img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
-                qr_data = decode_qr(img)
-                if qr_data:
-                    doc.close()
-                    return verify_aadhaar_qr(qr_data)
-            doc.close()
-        except Exception as e:
-            logger.warning(f"PDF QR scan failed: {e}")
-        return None
-
-    def _extract_embedded_xml(self, pdf_bytes: bytes) -> Optional[Dict[str, Any]]:
-        try:
-            import fitz
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            for name in doc.embfile_names():
-                if name.lower().endswith(".xml"):
-                    xml_bytes = doc.embfile_get(name)
-                    doc.close()
-                    return self.process_xml(xml_bytes)
-            doc.close()
-        except Exception as e:
-            logger.warning(f"PDF XML extraction failed: {e}")
-        return None
+        except Exception as exc:
+            raise DocumentVerificationError("Unable to open Offline e-KYC ZIP") from exc
