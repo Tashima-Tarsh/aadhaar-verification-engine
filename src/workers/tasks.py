@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.config.settings import settings
@@ -32,9 +32,7 @@ def _heartbeat_loop():
 threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
 
-async def _update_bulk_progress(
-    session: AsyncSession, request_id: UUID, succeeded: bool
-) -> None:
+async def _refresh_bulk_progress(session: AsyncSession, request_id: UUID) -> None:
     request = await session.get(VerificationRequest, request_id)
     if not request or not request.bulk_job_id:
         return
@@ -46,10 +44,20 @@ async def _update_bulk_progress(
     if not job:
         return
 
-    if succeeded:
-        job.completed_count += 1
-    else:
-        job.failed_count += 1
+    completed = await session.scalar(
+        select(func.count(VerificationRequest.id)).where(
+            VerificationRequest.bulk_job_id == job.id,
+            VerificationRequest.status == "COMPLETED",
+        )
+    )
+    failed = await session.scalar(
+        select(func.count(VerificationRequest.id)).where(
+            VerificationRequest.bulk_job_id == job.id,
+            VerificationRequest.status == "FAILED",
+        )
+    )
+    job.completed_count = int(completed or 0)
+    job.failed_count = int(failed or 0)
 
     processed = job.completed_count + job.failed_count
     if processed >= job.total_count:
@@ -61,7 +69,7 @@ async def _update_bulk_progress(
             else "PARTIAL"
         )
         job.completed_at = datetime.utcnow()
-    else:
+    elif processed > 0:
         job.status = "IN_PROGRESS"
 
 
@@ -87,25 +95,44 @@ def process_verification_task(
         engine = create_async_engine(settings.DATABASE_URL)
         factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         storage = StorageManager()
+        request_uuid = UUID(request_id)
+        tenant_uuid = UUID(tenant_id)
 
         try:
-            file_bytes = storage.download(storage_key)
-            if not file_bytes:
-                raise ValueError(f"File not found in storage: {storage_key}")
-
-            selfie_bytes = storage.download(selfie_key) if selfie_key else None
-            password = None
-            if password_encrypted:
-                from src.utils.crypto import decrypt_value
-
-                password = decrypt_value(password_encrypted)
-
             async with factory() as session:
                 repo = VerificationRepository(session)
+                existing = await repo.get_request_for_tenant(request_uuid, tenant_uuid)
+                if existing is None:
+                    raise ValueError("Verification request no longer exists")
+
+                # Celery acks_late can redeliver after a successful commit. Never re-run a
+                # terminal identity decision or require a source object that has been deleted.
+                if existing.status in {"COMPLETED", "FAILED"}:
+                    await _refresh_bulk_progress(session, request_uuid)
+                    await session.commit()
+                    return {
+                        "status": existing.status,
+                        "request_id": request_id,
+                        "reference_id": reference_id,
+                        "verification_outcome": existing.verification_outcome,
+                        "idempotent": True,
+                    }
+
+                file_bytes = storage.download(storage_key)
+                if not file_bytes:
+                    raise ValueError(f"File not found in storage: {storage_key}")
+
+                selfie_bytes = storage.download(selfie_key) if selfie_key else None
+                password = None
+                if password_encrypted:
+                    from src.utils.crypto import decrypt_value
+
+                    password = decrypt_value(password_encrypted)
+
                 service = VerificationService(repo)
                 result = await service.process_single_verification(
-                    request_id=UUID(request_id),
-                    tenant_id=UUID(tenant_id),
+                    request_id=request_uuid,
+                    tenant_id=tenant_uuid,
                     reference_id=reference_id,
                     file_bytes=file_bytes,
                     source_type=source_type,
@@ -115,19 +142,15 @@ def process_verification_task(
                     webhook_secret=webhook_secret,
                 )
 
-                await _update_bulk_progress(
-                    session,
-                    UUID(request_id),
-                    result.get("status") == "COMPLETED",
-                )
+                await _refresh_bulk_progress(session, request_uuid)
 
                 if settings.DELETE_SOURCE_AFTER_PROCESSING and storage.delete(storage_key):
-                    request = await session.get(VerificationRequest, UUID(request_id))
+                    request = await session.get(VerificationRequest, request_uuid)
                     if request:
                         request.document_storage_key = None
                     await repo.create_audit_log(
                         {
-                            "request_id": UUID(request_id),
+                            "request_id": request_uuid,
                             "event_type": "SOURCE_DOCUMENT_DELETED",
                             "event_metadata": {"retained": False},
                         }
@@ -154,15 +177,17 @@ def process_verification_task(
                 try:
                     async with factory() as session:
                         repo = VerificationRepository(session)
-                        await repo.mark_finished(UUID(request_id), "FAILED", "ERROR")
-                        await _update_bulk_progress(session, UUID(request_id), False)
-                        await repo.create_audit_log(
-                            {
-                                "request_id": UUID(request_id),
-                                "event_type": "WORKER_RETRIES_EXHAUSTED",
-                                "event_metadata": {"error": str(exc)[:1000]},
-                            }
-                        )
+                        existing = await repo.get_request_by_id(UUID(request_id))
+                        if existing and existing.status not in {"COMPLETED", "FAILED"}:
+                            await repo.mark_finished(UUID(request_id), "FAILED", "ERROR")
+                            await repo.create_audit_log(
+                                {
+                                    "request_id": UUID(request_id),
+                                    "event_type": "WORKER_RETRIES_EXHAUSTED",
+                                    "event_metadata": {"error": str(exc)[:1000]},
+                                }
+                            )
+                        await _refresh_bulk_progress(session, UUID(request_id))
                         await session.commit()
                 finally:
                     await engine.dispose()
