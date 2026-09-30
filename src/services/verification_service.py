@@ -1,23 +1,8 @@
-"""
-VerificationService — fixed:
-  - Removed VerificationStatus import (was missing from models)
-  - Uses string literals for status matching models
-  - Added idempotency, audit logging, webhook dispatch
-"""
-import uuid
-import logging
-from typing import Dict, Any, Optional
+from typing import Any, Dict
 from uuid import UUID
 
-from src.db.repositories.verification_repo import VerificationRepository
 from src.core.orchestrator import VerificationOrchestrator
-from src.services.webhook_service import WebhookService
-
-logger = logging.getLogger(__name__)
-
-PROCESSING = "PROCESSING"
-COMPLETED  = "COMPLETED"
-FAILED     = "FAILED"
+from src.db.repositories.verification_repo import VerificationRepository
 
 
 class VerificationService:
@@ -25,83 +10,59 @@ class VerificationService:
         self.repo = repo
         self.orchestrator = VerificationOrchestrator()
 
-    async def process_single_verification(
-        self,
-        tenant_id: UUID,
-        reference_id: str,
-        file_bytes: bytes,
-        source_type: str,
-        password: Optional[str] = None,
-        selfie_bytes: Optional[bytes] = None,
-        webhook_url: Optional[str] = None,
-        webhook_secret: Optional[str] = None,
-        metadata: Dict[str, Any] = None,
-    ) -> Dict[str, Any]:
+    async def process_existing_verification(self, request_id: UUID, *, file_bytes: bytes, source_type: str, share_code: str | None = None) -> Dict[str, Any]:
+        request = await self.repo.claim_request(request_id)
+        if request is None:
+            raise ValueError("Verification request does not exist")
+        if request.status in {"COMPLETED", "FAILED"} and request.result:
+            return self._payload_from_request(request)
 
-        # 1. Idempotency check
-        existing = await self.repo.get_request_by_reference(reference_id, tenant_id)
-        if existing and existing.status == COMPLETED:
-            return {"status": COMPLETED, "request_id": str(existing.id), "reference_id": reference_id, "idempotent": True}
-
-        # 2. Create request record
-        request = await self.repo.create_request({
-            "reference_id": reference_id,
-            "tenant_id":    tenant_id,
-            "source_type":  source_type,
-            "status":       PROCESSING,
-        })
-
-        # 3. Audit: start
-        await self.repo.create_audit_log({
-            "request_id":     request.id,
-            "event_type":     "PROCESSING_STARTED",
-            "event_metadata": {"source_type": source_type, "has_selfie": selfie_bytes is not None},
-        })
-
-        # 4. Run orchestrator
-        try:
-            result = await self.orchestrator.verify_document(
-                file_bytes, source_type, password=password, selfie_bytes=selfie_bytes
-            )
-        except Exception as e:
-            logger.error(f"Orchestrator error for {reference_id}: {e}", exc_info=True)
-            await self.repo.update_request_status(request.id, FAILED)
-            await self.repo.create_audit_log({"request_id": request.id, "event_type": "FAILED", "event_metadata": {"error": str(e)}})
-            return {"status": FAILED, "error_code": "ERR_INTERNAL", "request_id": str(request.id), "reference_id": reference_id}
-
-        final_status = COMPLETED if result.get("status") == COMPLETED else FAILED
-
-        # 5. Persist result
-        photo = result.get("photo_data")
-        addr  = result.get("address", {})
-        await self.repo.save_result({
-            "request_id":         request.id,
-            "full_name":          result.get("name"),
-            "masked_uid":         result.get("masked_aadhaar"),
-            "dob":                result.get("dob"),
-            "gender":             result.get("gender"),
-            "address_json":       addr,
-            "photo_storage_key":  None,  # populated by photo service when stored
+        await self.repo.create_audit_log({"request_id": request.id, "event_type": "PROCESSING_STARTED", "event_metadata": {"source_type": source_type}})
+        result = await self.orchestrator.verify_document(file_bytes=file_bytes, source_type=source_type, share_code=share_code)
+        await self.repo.save_or_update_result(request.id, {
+            "full_name": result.get("name"),
+            "masked_uid": result.get("masked_aadhaar"),
+            "reference_id_uidai": result.get("reference_id_uidai"),
+            "dob": result.get("dob"),
+            "gender": result.get("gender"),
+            "address_json": result.get("address"),
+            "photo_storage_key": None,
+            "credential_type": result.get("credential_type"),
+            "signature_valid": result.get("signature_valid"),
+            "qr_valid": result.get("qr_valid"),
+            "risk_score": result.get("risk_score"),
+            "risk_numeric": result.get("risk_numeric"),
+            "liveness_result": None,
+            "image_quality_score": None,
             "processing_time_ms": result.get("processing_time_ms"),
+            "error_code": result.get("error_code"),
+            "error_message": result.get("error_message"),
         })
-        await self.repo.update_request_status(request.id, final_status)
-
-        # 6. Audit: completion
+        await self.repo.finalize_request(
+            request.id, status=result["status"], credential_status=result.get("credential_status", "ERROR"),
+            trust_level=result.get("trust_level", "NONE"),
+        )
         await self.repo.create_audit_log({
-            "request_id":     request.id,
-            "event_type":     final_status,
-            "event_metadata": {"risk_score": result.get("risk_score"), "processing_ms": result.get("processing_time_ms")},
+            "request_id": request.id, "event_type": "CREDENTIAL_VERIFICATION_COMPLETED",
+            "event_metadata": {
+                "status": result["status"], "credential_status": result.get("credential_status"),
+                "signature_valid": result.get("signature_valid"), "processing_ms": result.get("processing_time_ms"),
+            },
         })
-
-        # 7. Webhook dispatch (fire-and-forget)
-        if webhook_url:
-            import asyncio
-            asyncio.create_task(WebhookService.dispatch(
-                webhook_url,
-                {**result, "request_id": str(request.id), "reference_id": reference_id, "photo_data": None},
-                secret=webhook_secret,
-            ))
-
-        # Strip raw photo bytes from API response
         result.pop("photo_data", None)
-        return {**result, "request_id": str(request.id), "reference_id": reference_id}
+        return {**result, "request_id": str(request.id), "reference_id": request.reference_id}
+
+    @staticmethod
+    def _payload_from_request(request) -> Dict[str, Any]:
+        result = request.result
+        return {
+            "request_id": str(request.id), "reference_id": request.reference_id, "status": request.status,
+            "credential_status": request.credential_status, "trust_level": request.trust_level,
+            "signature_valid": result.signature_valid if result else None,
+            "name": result.full_name if result else None, "dob": result.dob if result else None,
+            "gender": result.gender if result else None, "masked_aadhaar": result.masked_uid if result else None,
+            "address": result.address_json if result else None,
+            "risk_score": result.risk_score if result else "NOT_APPLICABLE",
+            "processing_time_ms": result.processing_time_ms if result else 0,
+            "error_code": result.error_code if result else None, "error_message": result.error_message if result else None,
+        }
