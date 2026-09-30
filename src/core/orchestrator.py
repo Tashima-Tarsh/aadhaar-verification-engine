@@ -1,5 +1,4 @@
-"""Verification orchestration with a strict separation between processing success
-and cryptographic credential authenticity."""
+"""Verification orchestration with strict trust-boundary semantics."""
 import logging
 import time
 from typing import Any, Dict, Optional
@@ -20,7 +19,9 @@ class VerificationOrchestrator:
         self.risk_scorer = RiskScoringEngine()
 
     async def verify_image(
-        self, image_bytes: bytes, selfie_bytes: Optional[bytes] = None
+        self,
+        image_bytes: bytes,
+        selfie_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         start = time.time()
         raw_img = load_image(image_bytes)
@@ -29,7 +30,12 @@ class VerificationOrchestrator:
 
         qr_data = decode_qr(processed)
         if not qr_data:
-            return self._error("ERR_QR_NOT_DETECTED", "No supported Aadhaar QR detected", start, quality)
+            return self._error(
+                "ERR_QR_NOT_DETECTED",
+                "No supported Aadhaar QR detected",
+                start,
+                quality,
+            )
 
         data = verify_aadhaar_qr(qr_data)
         if not data or data.get("error"):
@@ -48,21 +54,24 @@ class VerificationOrchestrator:
         quality: float,
         selfie_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
-        sig_valid = bool(
-            data.get("credential_signature_valid", data.get("signature_valid", False))
+        signature_valid = bool(
+            data.get(
+                "credential_signature_valid",
+                data.get("signature_valid", False),
+            )
         )
         photo_bytes = data.get("photo")
-        raw_addr = data.get("address") or {}
-        addr = self.address_normalizer.normalize_full(raw_addr)
+        addr = self.address_normalizer.normalize_full(data.get("address") or {})
 
-        # Local face matching is not UIDAI biometric authentication. Keep disabled by default.
         local_face_match = None
-        local_face_conf = None
+        local_face_confidence = None
         if settings.LIVENESS_ENABLED and selfie_bytes and photo_bytes:
             from src.core.liveness import LivenessModule
 
-            local_face_match, local_face_conf = LivenessModule().verify_liveness(
-                selfie_bytes, photo_bytes, use_deepface=True
+            local_face_match, local_face_confidence = LivenessModule().verify_liveness(
+                selfie_bytes,
+                photo_bytes,
+                use_deepface=True,
             )
 
         fields = [
@@ -71,22 +80,23 @@ class VerificationOrchestrator:
             data.get("gender"),
             data.get("masked_uid"),
         ]
-        completeness = sum(1 for f in fields if f) / len(fields)
+        completeness = sum(1 for field in fields if field) / len(fields)
 
-        signals = RiskSignals(
-            qr_signature_valid=sig_valid,
-            image_quality_score=quality,
-            address_completeness=addr.status,
-            photo_available="AVAILABLE" if photo_bytes else "NOT_AVAILABLE",
-            data_completeness=completeness,
-            liveness_passed=local_face_match,
+        numeric_risk, risk_class = self.risk_scorer.compute_score(
+            RiskSignals(
+                qr_signature_valid=signature_valid,
+                image_quality_score=quality,
+                address_completeness=addr.status,
+                photo_available="AVAILABLE" if photo_bytes else "NOT_AVAILABLE",
+                data_completeness=completeness,
+                liveness_passed=local_face_match,
+            )
         )
-        risk_score, risk_class = self.risk_scorer.compute_score(signals)
 
         return {
             "status": "COMPLETED",
-            "credential_signature_valid": sig_valid,
-            "qr_valid": sig_valid,
+            "credential_signature_valid": signature_valid,
+            "qr_valid": signature_valid,
             "qr_version": data.get("qr_version"),
             "name": data.get("name"),
             "dob": data.get("dob"),
@@ -106,7 +116,7 @@ class VerificationOrchestrator:
                 "status": addr.status,
             },
             "risk_score": risk_class.value,
-            "risk_numeric": risk_score,
+            "risk_numeric": numeric_risk,
             "liveness_result": (
                 "LOCAL_FACE_MATCH"
                 if local_face_match is True
@@ -114,7 +124,7 @@ class VerificationOrchestrator:
                 if local_face_match is False
                 else "NOT_PERFORMED"
             ),
-            "liveness_confidence": local_face_conf,
+            "liveness_confidence": local_face_confidence,
             "image_quality_score": quality,
             "processing_time_ms": int((time.time() - start) * 1000),
         }
@@ -129,6 +139,12 @@ class VerificationOrchestrator:
         start = time.time()
 
         if source_type == "IMAGE":
+            if not settings.ALLOW_LEGACY_CUSTOM_QR:
+                return self._error(
+                    "ERR_QR_REQUIRES_APPROVED_SCANNER",
+                    "Production QR verification must use the UIDAI-approved scanner/integration path",
+                    start,
+                )
             return await self.verify_image(file_bytes, selfie_bytes)
 
         from src.engines.document_processor import DocumentProcessor
@@ -136,6 +152,12 @@ class VerificationOrchestrator:
         processor = DocumentProcessor()
         try:
             if source_type == "PDF":
+                if not settings.ALLOW_LEGACY_CUSTOM_QR:
+                    return self._error(
+                        "ERR_QR_REQUIRES_APPROVED_SCANNER",
+                        "Production PDF QR verification must use the UIDAI-approved scanner/integration path",
+                        start,
+                    )
                 data = processor.process_pdf(file_bytes, password or "")
                 quality = 1.0
             elif source_type == "OFFLINE_EKYC_ZIP":
@@ -154,19 +176,32 @@ class VerificationOrchestrator:
             return self._error("ERR_DOCUMENT_INVALID", str(exc), start)
         except Exception:
             logger.exception("Document verification failed")
-            return self._error("ERR_DOCUMENT_INVALID", "Document verification failed", start)
+            return self._error(
+                "ERR_DOCUMENT_INVALID",
+                "Document verification failed",
+                start,
+            )
 
-        return await self._finalize_data(data, start, quality, selfie_bytes)
+        return await self._finalize_data(
+            data,
+            start,
+            quality,
+            selfie_bytes,
+        )
 
     def _error(
-        self, code: str, msg: str, start: float, quality: float = 0.0
+        self,
+        code: str,
+        message: str,
+        start: float,
+        quality: float = 0.0,
     ) -> Dict[str, Any]:
         return {
             "status": "FAILED",
             "credential_signature_valid": False,
             "qr_valid": False,
             "error_code": code,
-            "error_message": msg,
+            "error_message": message,
             "image_quality_score": quality,
             "processing_time_ms": int((time.time() - start) * 1000),
         }
