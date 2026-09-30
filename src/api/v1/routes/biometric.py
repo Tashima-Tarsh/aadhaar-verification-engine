@@ -1,7 +1,7 @@
 from typing import Any, Dict
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+import httpx\n\nfrom fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.v1.dependencies.auth import get_current_tenant
