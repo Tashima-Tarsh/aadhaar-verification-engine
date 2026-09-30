@@ -28,7 +28,7 @@ from src.core.security import (
     verify_password,
 )
 from src.db.models import HotelUser, Tenant
-from src.services.webhook_service import UnsafeWebhookURL, validate_webhook_url
+from src.services.webhook_service import UnsafeWebhookURL, validate_webhook_url\nfrom src.utils.crypto import encrypt_value
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -144,7 +144,7 @@ async def create_tenant(body: TenantCreateSchema, db: AsyncSession = Depends(get
         name=body.name.strip(),
         api_key_hash=hash_api_key(plain_key),
         webhook_url=body.webhook_url,
-        webhook_secret=body.webhook_secret,
+        webhook_secret=encrypt_value(body.webhook_secret) if body.webhook_secret else None,
     )
     db.add(tenant)
     try:
