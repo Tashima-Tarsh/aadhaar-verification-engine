@@ -42,13 +42,13 @@ async def submit_bulk(
     password: Optional[str] = Form(None),
     webhook_url: Optional[str] = Form(None),
     consent_obtained: bool = Form(...),
-    consent_version: str = Form("hotel-checkin-v1"),
-    purpose: str = Form("HOTEL_CHECKIN"),
+    consent_version: str = Form("identity-verification-v1"),
+    purpose: str = Form("IDENTITY_VERIFICATION"),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
     if not consent_obtained:
-        raise HTTPException(status_code=400, detail="Explicit guest consent is required")
+        raise HTTPException(status_code=400, detail="Explicit subject consent is required")
     if not files or len(files) > settings.MAX_BULK_FILES:
         raise HTTPException(
             status_code=400,
