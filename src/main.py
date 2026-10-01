@@ -55,6 +55,7 @@ app.add_middleware(
         "X-API-Key",
         "X-Request-ID",
         "X-Admin-Key",
+        "X-CSRF-Token",
     ],
 )
 app.add_middleware(
