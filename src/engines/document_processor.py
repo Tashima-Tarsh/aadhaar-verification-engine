@@ -70,10 +70,7 @@ class DocumentProcessor:
         digest_method = reference.find(f"{{{DSIG_NS}}}DigestMethod")
         digest_value = reference.findtext(f"{{{DSIG_NS}}}DigestValue")
         digest_alg = digest_method.get("Algorithm", "") if digest_method is not None else ""
-        if digest_alg not in (
-            "http://www.w3.org/2001/04/xmlenc#sha256",
-            "http://www.w3.org/2000/09/xmldsig#sha1",
-        ):
+        if digest_alg != "http://www.w3.org/2001/04/xmlenc#sha256":
             raise ValueError("Unsupported XML digest algorithm")
 
         unsigned_root = copy.deepcopy(root)
@@ -85,11 +82,7 @@ class DocumentProcessor:
         canonical_document = etree.tostring(
             unsigned_root, method="c14n", exclusive=False, with_comments=False
         )
-        digest = (
-            hashlib.sha256(canonical_document).digest()
-            if digest_alg.endswith("sha256")
-            else hashlib.sha1(canonical_document).digest()
-        )
+        digest = hashlib.sha256(canonical_document).digest()
         expected_digest = base64.b64decode("".join((digest_value or "").split()))
         if not __import__("hmac").compare_digest(digest, expected_digest):
             raise ValueError("Offline e-KYC XML digest mismatch")
@@ -111,7 +104,10 @@ class DocumentProcessor:
         signature_method = signed_info.find(f"{{{DSIG_NS}}}SignatureMethod")
         signature_alg = signature_method.get("Algorithm", "") if signature_method is not None else ""
         if signature_alg == "http://www.w3.org/2000/09/xmldsig#rsa-sha1":
-            hash_alg = hashes.SHA1()
+            # UIDAI's published Offline e-KYC XMLDSig example uses RSA-SHA1 for
+            # signature verification while the referenced document digest is SHA-256.
+            # This path verifies existing signed credentials; it never creates SHA-1 signatures.
+            hash_alg = hashes.SHA1()  # nosec B303
         elif signature_alg in (
             "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
             "http://www.w3.org/2000/09/xmldsig#rsa-sha256",
