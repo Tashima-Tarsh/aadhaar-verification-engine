@@ -64,7 +64,9 @@ services:
     logging: *default-logging
 
   minio:
-    image: minio/minio:latest
+    build:
+      context: .
+      dockerfile: docker/minio.Dockerfile
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
@@ -81,7 +83,9 @@ services:
     logging: *default-logging
 
   minio_init:
-    image: minio/mc:latest
+    build:
+      context: .
+      dockerfile: docker/mc.Dockerfile
     depends_on:
       minio:
         condition: service_healthy
