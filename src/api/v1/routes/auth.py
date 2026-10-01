@@ -24,9 +24,9 @@ from src.utils.crypto import AuthHandler
 
 router = APIRouter()
 
-ACCESS_COOKIE = "__Host-id_access"
-REFRESH_COOKIE = "__Host-id_refresh"
-CSRF_COOKIE = "__Host-id_csrf"
+ACCESS_COOKIE = "id_access"
+REFRESH_COOKIE = "id_refresh"
+CSRF_COOKIE = "id_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 
 
