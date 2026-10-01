@@ -1,7 +1,9 @@
+from io import BytesIO
 import os
 import uuid
 
 import pytest
+from fastapi import UploadFile
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
@@ -24,6 +26,7 @@ from src.db.models import Tenant, VerificationRequest
 from src.services.biometric_provider import BiometricProvider, BiometricProviderUnavailable
 from src.services.webhook_service import _validate_webhook_url
 from src.utils.crypto import AuthHandler
+from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
 
 
 def test_source_detection_supports_offline_ekyc_zip():
@@ -75,3 +78,26 @@ async def test_biometric_provider_refuses_to_fake_uidai_auth_when_disabled():
 
 def test_source_documents_default_to_zero_retention():
     assert settings.DELETE_SOURCE_AFTER_PROCESSING is True
+
+
+@pytest.mark.asyncio
+async def test_upload_reader_rejects_payload_before_unbounded_buffering():
+    upload = UploadFile(filename="oversized.xml", file=BytesIO(b"x" * 17))
+    with pytest.raises(UploadLimitExceeded):
+        await read_upload_limited(upload, 16, chunk_size=4)
+
+
+def test_source_magic_rejects_extension_spoofing():
+    validate_source_signature(b"PK\x03\x04payload", "OFFLINE_EKYC_ZIP")
+    validate_source_signature(b"\xef\xbb\xbf  <OfflinePaperlessKyc/>", "OFFLINE_EKYC_XML")
+    validate_source_signature(b"%PDF-1.7\n", "PDF")
+    validate_source_signature(b"\x89PNG\r\n\x1a\nrest", "IMAGE")
+
+    with pytest.raises(ValueError):
+        validate_source_signature(b"not-a-zip", "OFFLINE_EKYC_ZIP")
+    with pytest.raises(ValueError):
+        validate_source_signature(b"not-xml", "OFFLINE_EKYC_XML")
+    with pytest.raises(ValueError):
+        validate_source_signature(b"not-pdf", "PDF")
+    with pytest.raises(ValueError):
+        validate_source_signature(b"not-image", "IMAGE")
