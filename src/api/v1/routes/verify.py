@@ -195,7 +195,7 @@ def _response_from_request(request):
                 "dob": r.dob,
                 "gender": r.gender,
                 "masked_aadhaar": r.masked_uid,
-                "address": r.address_json,
+                "address": r.address_json or None,
                 "risk_score": r.risk_score or "NOT_APPLICABLE",
                 "liveness_result": r.liveness_result,
                 "image_quality_score": r.image_quality_score,
