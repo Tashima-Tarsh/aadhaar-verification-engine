@@ -1,4 +1,4 @@
-"""Database models for multi-tenant hotel identity verification."""
+"""Database models for multi-tenant Aadhaar identity verification."""
 import datetime
 import os
 import uuid
@@ -68,8 +68,8 @@ class VerificationRequest(Base):
     status = Column(String(20), default="PENDING", nullable=False, index=True)
     verification_outcome = Column(String(32), nullable=True, index=True)
 
-    # Hotel/OVSE evidence. Consent is required before offline Aadhaar verification.
-    purpose = Column(String(64), default="HOTEL_CHECKIN", nullable=False)
+    # Purpose/consent evidence. Consent is required before offline Aadhaar verification.
+    purpose = Column(String(64), default="IDENTITY_VERIFICATION", nullable=False)
     consent_obtained = Column(Boolean, default=False, nullable=False)
     consent_timestamp = Column(DateTime, nullable=True)
     consent_version = Column(String(32), nullable=True)
