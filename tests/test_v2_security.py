@@ -20,6 +20,7 @@ os.environ.setdefault("UIDAI_OFFLINE_XML_CERT_PATH", "certs/uidai_offline_public
 os.environ.setdefault("ALLOW_LEGACY_CUSTOM_QR", "false")
 
 from src.api.v1.routes.auth import _require_csrf, _set_browser_session
+from src.api.v1.schemas.verify import VerifyResponseSchema
 from src.api.v1.routes.verify import _detect_source_type
 from src.config.settings import settings
 from src.core.orchestrator import VerificationOrchestrator
@@ -147,3 +148,32 @@ def test_csrf_requires_matching_cookie_and_header_for_browser_session():
     with pytest.raises(HTTPException) as exc_info:
         _require_csrf(invalid)
     assert exc_info.value.status_code == 403
+
+
+def test_failed_verification_response_accepts_missing_address():
+    response = VerifyResponseSchema.model_validate({
+        "request_id": uuid.uuid4(),
+        "reference_id": "SMOKE-FAILED",
+        "status": "FAILED",
+        "verification_outcome": "ERROR",
+        "address": None,
+        "risk_score": "NOT_APPLICABLE",
+        "processing_time_ms": 0,
+        "error_code": "ERR_DOCUMENT_INVALID",
+        "error_message": "Invalid signed document",
+    })
+    assert response.status.value == "FAILED"
+    assert response.address is None
+
+
+def test_empty_address_payload_has_explicit_unavailable_status():
+    response = VerifyResponseSchema.model_validate({
+        "request_id": uuid.uuid4(),
+        "reference_id": "SMOKE-EMPTY-ADDRESS",
+        "status": "FAILED",
+        "verification_outcome": "ERROR",
+        "address": {},
+        "processing_time_ms": 0,
+    })
+    assert response.address is not None
+    assert response.address.status.value == "UNAVAILABLE"
