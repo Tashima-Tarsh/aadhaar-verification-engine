@@ -1,13 +1,31 @@
 import axios from 'axios'
 
+function getCookie(name: string): string | null {
+  if (typeof document === 'undefined') return null
+  const prefix = `${name}=`
+  const entry = document.cookie
+    .split('; ')
+    .find((row) => row.startsWith(prefix))
+  return entry ? decodeURIComponent(entry.slice(prefix.length)) : null
+}
+
+function csrfHeaders(): Record<string, string> {
+  const token = getCookie('id_csrf')
+  return token ? { 'X-CSRF-Token': token } : {}
+}
+
 const api = axios.create({
   baseURL: '/api/v1',
-  headers: { 'Content-Type': 'application/json' },
+  withCredentials: true,
 })
 
 api.interceptors.request.use((config) => {
-  const token = typeof window !== 'undefined' ? sessionStorage.getItem('access_token') : null
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  const method = (config.method || 'get').toLowerCase()
+  if (['post', 'put', 'patch', 'delete'].includes(method)) {
+    config.headers = config.headers || {}
+    const token = getCookie('id_csrf')
+    if (token) config.headers['X-CSRF-Token'] = token
+  }
   return config
 })
 
@@ -15,22 +33,24 @@ api.interceptors.response.use(
   (res) => res,
   async (err) => {
     const original = err.config
-    if (err.response?.status === 401 && !original?._retry) {
+    const url = String(original?.url || '')
+    const authRequest = url.includes('/auth/browser-login') || url.includes('/auth/browser-refresh')
+
+    if (err.response?.status === 401 && !original?._retry && !authRequest) {
       original._retry = true
-      const refresh = sessionStorage.getItem('refresh_token')
-      if (refresh) {
-        try {
-          const res = await axios.post('/api/v1/auth/refresh', {
-            refresh_token: refresh,
-          })
-          sessionStorage.setItem('access_token', res.data.access_token)
-          sessionStorage.setItem('refresh_token', res.data.refresh_token)
-          original.headers = original.headers || {}
-          original.headers.Authorization = `Bearer ${res.data.access_token}`
-          return api(original)
-        } catch {
-          sessionStorage.removeItem('access_token')
-          sessionStorage.removeItem('refresh_token')
+      try {
+        await axios.post(
+          '/api/v1/auth/browser-refresh',
+          null,
+          {
+            withCredentials: true,
+            headers: csrfHeaders(),
+          },
+        )
+        return api(original)
+      } catch {
+        if (typeof window !== 'undefined') {
+          window.location.assign('/login')
         }
       }
     }
@@ -38,4 +58,5 @@ api.interceptors.response.use(
   }
 )
 
+export { csrfHeaders }
 export default api
