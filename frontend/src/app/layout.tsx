@@ -6,16 +6,17 @@ import Link from 'next/link'
 const inter = Inter({ subsets: ['latin'] })
 
 export const metadata: Metadata = {
-  title: 'Aadhaar Intelligence Platform',
-  description: 'Enterprise-grade offline Aadhaar identity verification',
+  title: 'Hotel Identity Verification Gateway',
+  description: 'Consent-based Aadhaar offline verification for hotel check-in',
 }
 
 const navItems = [
   { href: '/dashboard', label: 'Dashboard' },
-  { href: '/upload',    label: 'Verify' },
-  { href: '/batch',     label: 'Bulk Upload' },
-  { href: '/results',   label: 'Results' },
-  { href: '/reports',   label: 'Reports' },
+  { href: '/upload', label: 'Verify' },
+  { href: '/batch', label: 'Bulk' },
+  { href: '/results', label: 'Results' },
+  { href: '/reports', label: 'Reports' },
+  { href: '/login', label: 'Login' },
 ]
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -23,8 +24,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en">
       <body className={`${inter.className} bg-gray-50 min-h-screen`}>
         <nav className="bg-white border-b px-6 py-3 flex items-center gap-8 sticky top-0 z-50">
-          <span className="font-bold text-blue-700 text-lg tracking-tight">AADHAAR INTEL</span>
-          <div className="flex gap-6">
+          <span className="font-bold text-blue-700 text-lg tracking-tight">HOTEL ID GATEWAY</span>
+          <div className="flex gap-6 flex-wrap">
             {navItems.map(({ href, label }) => (
               <Link
                 key={href}

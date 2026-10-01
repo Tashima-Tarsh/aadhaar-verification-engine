@@ -1,0 +1,48 @@
+name: production-v2-ci
+
+on:
+  push:
+    branches:
+      - production-hotel-identity-v2
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install backend
+        run: pip install ".[test]"
+      - name: Compile Python
+        run: python -m compileall -q src alembic
+      - name: Run V2 regression tests
+        run: pytest -q tests/test_v2_security.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install frontend
+        run: npm install
+      - name: Build frontend
+        run: npm run build
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose
+        run: |
+          cp .env.example .env
+          docker compose config >/dev/null

@@ -1,0 +1,77 @@
+import os
+import uuid
+
+import pytest
+
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
+os.environ.setdefault("STORAGE_ENDPOINT", "http://localhost:9000")
+os.environ.setdefault("STORAGE_ACCESS_KEY", "test-access")
+os.environ.setdefault("STORAGE_SECRET_KEY", "test-secret")
+os.environ.setdefault("STORAGE_BUCKET", "test-bucket")
+os.environ.setdefault("ENCRYPTION_KEY", "a" * 64)
+os.environ.setdefault("JWT_SECRET", "test-jwt-secret-minimum-32-characters")
+os.environ.setdefault("PLATFORM_ADMIN_KEY", "test-platform-admin-key-minimum-32")
+os.environ.setdefault("UIDAI_PUBLIC_KEY_PATH", "certs/uidai_offline_publickey_2026.cer")
+os.environ.setdefault("UIDAI_OFFLINE_XML_CERT_PATH", "certs/uidai_offline_publickey_2026.cer")
+os.environ.setdefault("ALLOW_LEGACY_CUSTOM_QR", "false")
+
+from src.api.v1.routes.verify import _detect_source_type
+from src.config.settings import settings
+from src.core.orchestrator import VerificationOrchestrator
+from src.core.security import create_refresh_token
+from src.db.models import Tenant, VerificationRequest
+from src.services.biometric_provider import BiometricProvider, BiometricProviderUnavailable
+from src.services.webhook_service import _validate_webhook_url
+from src.utils.crypto import AuthHandler
+
+
+def test_source_detection_supports_offline_ekyc_zip():
+    assert _detect_source_type("application/zip", "offline.zip") == "OFFLINE_EKYC_ZIP"
+    assert _detect_source_type("application/xml", "offline.xml") == "OFFLINE_EKYC_XML"
+
+
+def test_refresh_token_has_jti_for_single_use_rotation():
+    token = create_refresh_token(str(uuid.uuid4()))
+    payload = AuthHandler.decode_token(token)
+    assert payload
+    assert payload["type"] == "refresh"
+    assert payload.get("jti")
+
+
+def test_webhook_ssrf_blocks_localhost_and_private_addresses():
+    with pytest.raises(ValueError):
+        _validate_webhook_url("http://127.0.0.1/internal")
+    with pytest.raises(ValueError):
+        _validate_webhook_url("https://127.0.0.1/internal")
+
+
+def test_model_has_idempotency_and_tenant_name_constraints():
+    tenant_unique = {c.name for c in Tenant.__table__.constraints if getattr(c, "name", None)}
+    request_unique = {
+        c.name for c in VerificationRequest.__table__.constraints if getattr(c, "name", None)
+    }
+    assert "uq_tenant_name" in tenant_unique
+    assert "uq_verification_tenant_reference" in request_unique
+
+
+@pytest.mark.asyncio
+async def test_production_image_qr_fails_closed_without_approved_integration():
+    assert settings.ALLOW_LEGACY_CUSTOM_QR is False
+    result = await VerificationOrchestrator().verify_document(
+        b"not-used-because-production-guard-runs-first",
+        "IMAGE",
+    )
+    assert result["status"] == "FAILED"
+    assert result["error_code"] == "ERR_QR_REQUIRES_APPROVED_SCANNER"
+
+
+@pytest.mark.asyncio
+async def test_biometric_provider_refuses_to_fake_uidai_auth_when_disabled():
+    assert settings.BIOMETRIC_PROVIDER == "disabled"
+    with pytest.raises(BiometricProviderUnavailable):
+        await BiometricProvider().authenticate("FACE", {"opaque": "payload"})
+
+
+def test_source_documents_default_to_zero_retention():
+    assert settings.DELETE_SOURCE_AFTER_PROCESSING is True

@@ -1,13 +1,10 @@
-"""
-StorageManager — keeps user's sync boto3 client, adds async save/read via aiofiles for local,
-                  and both upload + download presigned URLs.
-"""
-import boto3
 import logging
 import uuid
 from pathlib import Path
-from botocore.config import Config
 from typing import Optional
+
+import boto3
+from botocore.config import Config
 
 from src.config.settings import settings
 
@@ -31,48 +28,69 @@ class StorageManager:
             )
         return self._client
 
-    def generate_presigned_upload_url(self, object_name: str, expiration: int = 3600) -> Optional[str]:
+    def generate_presigned_upload_url(self, object_name: str, expiration: int = 900) -> Optional[str]:
         try:
             return self._get_client().generate_presigned_url(
                 "put_object",
                 Params={"Bucket": self.bucket, "Key": object_name},
                 ExpiresIn=expiration,
             )
-        except Exception as e:
-            logger.error(f"presigned upload URL failed: {e}")
+        except Exception:
+            logger.exception("presigned upload URL failed")
             return None
 
-    def generate_presigned_download_url(self, object_name: str, expiration: int = 3600) -> Optional[str]:
+    def generate_presigned_download_url(self, object_name: str, expiration: int = 300) -> Optional[str]:
         try:
             return self._get_client().generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self.bucket, "Key": object_name},
                 ExpiresIn=expiration,
             )
-        except Exception as e:
-            logger.error(f"presigned download URL failed: {e}")
+        except Exception:
+            logger.exception("presigned download URL failed")
             return None
 
     def upload(self, data: bytes, object_name: str) -> bool:
         try:
-            self._get_client().put_object(Bucket=self.bucket, Key=object_name, Body=data)
+            self._get_client().put_object(
+                Bucket=self.bucket,
+                Key=object_name,
+                Body=data,
+                ServerSideEncryption="AES256",
+            )
             return True
-        except Exception as e:
-            logger.error(f"upload failed: {e}")
+        except Exception:
+            logger.exception("upload failed")
             return False
 
     def download(self, object_name: str) -> Optional[bytes]:
         try:
             response = self._get_client().get_object(Bucket=self.bucket, Key=object_name)
             return response["Body"].read()
-        except Exception as e:
-            logger.error(f"download failed: {e}")
+        except Exception:
+            logger.exception("download failed")
             return None
 
-    def save_upload(self, data: bytes, filename: str, folder: str = "uploads") -> str:
-        ext = Path(filename).suffix or ""
-        key = f"{folder}/{uuid.uuid4().hex}{ext}"
-        self.upload(data, key)
+    def delete(self, object_name: str) -> bool:
+        try:
+            self._get_client().delete_object(Bucket=self.bucket, Key=object_name)
+            return True
+        except Exception:
+            logger.exception("delete failed")
+            return False
+
+    def save_upload(
+        self,
+        data: bytes,
+        filename: str,
+        folder: str = "uploads",
+        tenant_id: Optional[str] = None,
+    ) -> str:
+        ext = Path(filename).suffix.lower()
+        safe_folder = f"{folder}/{tenant_id}" if tenant_id else folder
+        key = f"{safe_folder}/{uuid.uuid4().hex}{ext}"
+        if not self.upload(data, key):
+            raise RuntimeError("Document storage failed")
         return key
 
 

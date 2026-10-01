@@ -1,7 +1,7 @@
-from pydantic import BaseModel, Field, UUID4
-from typing import Optional, Dict, Any, List
-from datetime import date
 from enum import Enum
+from typing import Any, Dict, Optional
+
+from pydantic import BaseModel, Field, UUID4
 
 
 class VerificationStatus(str, Enum):
@@ -20,7 +20,7 @@ class PhotoStatus(str, Enum):
 class AddressStatus(str, Enum):
     COMPLETE = "COMPLETE"
     PARTIAL = "PARTIAL"
-    MISSING = "MISSING"
+    UNAVAILABLE = "UNAVAILABLE"
 
 
 class RiskScore(str, Enum):
@@ -32,33 +32,33 @@ class RiskScore(str, Enum):
 
 class AddressSchema(BaseModel):
     full: Optional[str] = None
+    house: Optional[str] = None
+    street: Optional[str] = None
+    landmark: Optional[str] = None
+    city: Optional[str] = None
     state: Optional[str] = None
     district: Optional[str] = None
     pincode: Optional[str] = None
     status: AddressStatus
 
 
-class VerifyRequestSchema(BaseModel):
-    reference_id: str = Field(..., max_length=128)
-    password: Optional[str] = None
-    enable_liveness: bool = False
-    metadata: Optional[Dict[str, Any]] = None
-
-
 class VerifyResponseSchema(BaseModel):
     request_id: UUID4
     reference_id: str
     status: VerificationStatus
+    verification_outcome: Optional[str] = None
+    credential_signature_valid: Optional[bool] = None
     qr_valid: Optional[bool] = None
     name: Optional[str] = None
     dob: Optional[str] = None
     gender: Optional[str] = None
     masked_aadhaar: Optional[str] = None
     photo_status: PhotoStatus = PhotoStatus.NOT_AVAILABLE
-    photo_data: Optional[str] = None
     address: Optional[AddressSchema] = None
     risk_score: RiskScore = RiskScore.NOT_APPLICABLE
     liveness_result: Optional[str] = None
+    biometric_mode: Optional[str] = None
+    biometric_result: Optional[str] = None
     image_quality_score: Optional[float] = None
     processing_time_ms: int = 0
     error_code: Optional[str] = None
@@ -92,7 +92,7 @@ class TokenSchema(BaseModel):
 
 
 class TenantCreateSchema(BaseModel):
-    name: str = Field(..., max_length=100)
+    name: str = Field(..., min_length=2, max_length=100)
     webhook_url: Optional[str] = None
     webhook_secret: Optional[str] = None
 
@@ -107,12 +107,6 @@ class TenantResponseSchema(BaseModel):
 
     class Config:
         from_attributes = True
-
-
-class StorageUploadSchema(BaseModel):
-    upload_url: str
-    object_key: str
-    download_url: Optional[str] = None
 
 
 class ReportSummarySchema(BaseModel):

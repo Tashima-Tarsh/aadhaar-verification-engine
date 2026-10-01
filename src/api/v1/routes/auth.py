@@ -1,19 +1,32 @@
-import logging
-from datetime import datetime
+import secrets
+import uuid
 
+import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.v1.dependencies.auth import get_platform_admin
 from src.api.v1.schemas.verify import TokenSchema, TenantCreateSchema, TenantResponseSchema
+from src.config.settings import settings
 from src.core.database import get_db
-from src.core.security import generate_api_key, hash_api_key, create_access_token, create_refresh_token
+from src.core.security import (
+    create_access_token,
+    create_refresh_token,
+    generate_api_key,
+    hash_api_key,
+)
 from src.db.models import Tenant
 from src.utils.crypto import AuthHandler
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class RefreshBody(BaseModel):
+    refresh_token: str
 
 
 @router.post("/auth/token", response_model=TokenSchema)
@@ -21,66 +34,92 @@ async def login(
     form: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ):
-    """Authenticate with tenant name + API key to obtain JWT tokens."""
     result = await db.execute(
-        select(Tenant).where(Tenant.name == form.username, Tenant.is_active == True)
+        select(Tenant).where(Tenant.name == form.username, Tenant.is_active.is_(True))
     )
     tenant = result.scalar_one_or_none()
-
-    if not tenant or hash_api_key(form.password) != tenant.api_key_hash:
+    if not tenant or not secrets.compare_digest(
+        hash_api_key(form.password), tenant.api_key_hash
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    access_token = create_access_token(str(tenant.id))
-    refresh_token = create_refresh_token(str(tenant.id))
-    return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer"}
+    return {
+        "access_token": create_access_token(str(tenant.id)),
+        "refresh_token": create_refresh_token(str(tenant.id)),
+        "token_type": "bearer",
+    }
 
 
 @router.post("/auth/refresh", response_model=TokenSchema)
 async def refresh_token(
-    refresh_token_str: str,
+    body: RefreshBody,
     db: AsyncSession = Depends(get_db),
 ):
-    """Exchange a valid refresh token for new access + refresh tokens."""
-    payload = AuthHandler.decode_token(refresh_token_str)
-    if not payload or payload.get("type") != "refresh":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+    payload = AuthHandler.decode_token(body.refresh_token)
+    if not payload or payload.get("type") != "refresh" or not payload.get("jti"):
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
 
-    import uuid as _uuid
     try:
-        tenant_uuid = _uuid.UUID(payload.get("sub"))
+        redis = redis_async.from_url(settings.REDIS_URL, decode_responses=True)
+        ttl = max(settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, 60)
+        accepted = await redis.set(
+            f"refresh-used:{payload['jti']}",
+            "1",
+            ex=ttl,
+            nx=True,
+        )
+        await redis.aclose()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication session store unavailable",
+        ) from exc
+
+    if not accepted:
+        raise HTTPException(status_code=401, detail="Refresh token already used")
+
+    try:
+        tenant_uuid = uuid.UUID(payload.get("sub"))
     except (TypeError, ValueError):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject")
-    result = await db.execute(select(Tenant).where(Tenant.id == tenant_uuid, Tenant.is_active == True))
+        raise HTTPException(status_code=401, detail="Invalid token subject")
+
+    result = await db.execute(
+        select(Tenant).where(Tenant.id == tenant_uuid, Tenant.is_active.is_(True))
+    )
     tenant = result.scalar_one_or_none()
     if not tenant:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Tenant not found")
+        raise HTTPException(status_code=401, detail="Tenant not found")
 
-    access_token = create_access_token(str(tenant.id))
-    new_refresh = create_refresh_token(str(tenant.id))
-    return {"access_token": access_token, "refresh_token": new_refresh, "token_type": "bearer"}
+    return {
+        "access_token": create_access_token(str(tenant.id)),
+        "refresh_token": create_refresh_token(str(tenant.id)),
+        "token_type": "bearer",
+    }
 
 
-@router.post("/tenants", response_model=TenantResponseSchema, status_code=status.HTTP_201_CREATED)
+@router.post("/tenants", response_model=TenantResponseSchema, status_code=201)
 async def create_tenant(
     body: TenantCreateSchema,
+    _: bool = Depends(get_platform_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Register a new tenant and return their plain-text API key (shown once)."""
     plain_key = generate_api_key()
-    key_hash = hash_api_key(plain_key)
-
     tenant = Tenant(
         name=body.name,
-        api_key_hash=key_hash,
+        api_key_hash=hash_api_key(plain_key),
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
     )
     db.add(tenant)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Tenant name already exists")
     await db.refresh(tenant)
 
     return {
@@ -96,11 +135,15 @@ async def create_tenant(
 @router.post("/tenants/{tenant_id}/regenerate-key", response_model=TenantResponseSchema)
 async def regenerate_api_key(
     tenant_id: str,
+    _: bool = Depends(get_platform_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Rotate the API key for a tenant (admin operation)."""
-    from sqlalchemy import select
-    result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+    try:
+        tid = uuid.UUID(tenant_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid tenant id")
+
+    result = await db.execute(select(Tenant).where(Tenant.id == tid))
     tenant = result.scalar_one_or_none()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
