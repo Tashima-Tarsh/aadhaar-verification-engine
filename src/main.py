@@ -9,7 +9,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
-from src.api.v1.routes import auth, batch, biometric, health, reports, storage, verify
+from src.api.v1.routes import auth, batch, biometric, health, reports, verify
 from src.config.settings import settings
 from src.core.logging import configure_logging
 
@@ -120,4 +120,3 @@ app.include_router(verify.router, prefix=prefix, tags=["Verification"])
 app.include_router(biometric.router, prefix=prefix, tags=["Biometric"])
 app.include_router(batch.router, prefix=prefix, tags=["Bulk"])
 app.include_router(reports.router, prefix=prefix, tags=["Reports"])
-app.include_router(storage.router, prefix=prefix, tags=["Storage"])
