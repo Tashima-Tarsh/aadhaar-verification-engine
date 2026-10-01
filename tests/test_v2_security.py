@@ -3,7 +3,8 @@ import os
 import uuid
 
 import pytest
-from fastapi import UploadFile
+from fastapi import HTTPException, Response, UploadFile
+from starlette.requests import Request
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
@@ -18,6 +19,7 @@ os.environ.setdefault("UIDAI_PUBLIC_KEY_PATH", "certs/uidai_offline_publickey_20
 os.environ.setdefault("UIDAI_OFFLINE_XML_CERT_PATH", "certs/uidai_offline_publickey_2026.cer")
 os.environ.setdefault("ALLOW_LEGACY_CUSTOM_QR", "false")
 
+from src.api.v1.routes.auth import _require_csrf, _set_browser_session
 from src.api.v1.routes.verify import _detect_source_type
 from src.config.settings import settings
 from src.core.orchestrator import VerificationOrchestrator
@@ -101,3 +103,47 @@ def test_source_magic_rejects_extension_spoofing():
         validate_source_signature(b"not-pdf", "PDF")
     with pytest.raises(ValueError):
         validate_source_signature(b"not-image", "IMAGE")
+
+
+def test_production_browser_session_uses_secure_httponly_cookies():
+    original_environment = settings.ENVIRONMENT
+    try:
+        settings.ENVIRONMENT = "production"
+        response = Response()
+        _set_browser_session(response, "access-token", "refresh-token")
+        cookies = [value.decode() for key, value in response.raw_headers if key.lower() == b"set-cookie"]
+        access = next(value for value in cookies if value.startswith("id_access="))
+        refresh = next(value for value in cookies if value.startswith("id_refresh="))
+        csrf = next(value for value in cookies if value.startswith("id_csrf="))
+
+        assert "HttpOnly" in access and "Secure" in access and "SameSite=strict" in access
+        assert "HttpOnly" in refresh and "Secure" in refresh and "SameSite=strict" in refresh
+        assert "HttpOnly" not in csrf and "Secure" in csrf and "SameSite=strict" in csrf
+    finally:
+        settings.ENVIRONMENT = original_environment
+
+
+def test_csrf_requires_matching_cookie_and_header_for_browser_session():
+    valid = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/verify",
+        "headers": [
+            (b"cookie", b"id_csrf=expected"),
+            (b"x-csrf-token", b"expected"),
+        ],
+    })
+    _require_csrf(valid)
+
+    invalid = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/verify",
+        "headers": [
+            (b"cookie", b"id_csrf=expected"),
+            (b"x-csrf-token", b"wrong"),
+        ],
+    })
+    with pytest.raises(HTTPException) as exc_info:
+        _require_csrf(invalid)
+    assert exc_info.value.status_code == 403
