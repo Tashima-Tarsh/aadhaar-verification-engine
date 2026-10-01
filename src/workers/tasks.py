@@ -165,6 +165,7 @@ def process_verification_task(
         return asyncio.run(_run())
     except Exception as exc:
         logger.exception("Task failed for %s", reference_id)
+        error_message = str(exc)[:1000]
 
         if self.request.retries >= self.max_retries:
             async def _mark_failed():
@@ -184,7 +185,7 @@ def process_verification_task(
                                 {
                                     "request_id": UUID(request_id),
                                     "event_type": "WORKER_RETRIES_EXHAUSTED",
-                                    "event_metadata": {"error": str(exc)[:1000]},
+                                    "event_metadata": {"error": error_message},
                                 }
                             )
                         await _refresh_bulk_progress(session, UUID(request_id))
