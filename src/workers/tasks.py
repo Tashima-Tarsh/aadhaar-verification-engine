@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -17,7 +18,7 @@ from src.utils.storage import StorageManager
 from src.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-_HEARTBEAT_FILE = Path("/tmp/worker_healthy")
+_HEARTBEAT_FILE = Path(tempfile.gettempdir()) / "worker_healthy"
 
 
 def _heartbeat_loop():
