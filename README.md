@@ -2,7 +2,7 @@
 
 > **Verify the credential. Authenticate the person. Preserve the evidence.**
 
-[![Production V2 CI](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-v2-ci.yml/badge.svg)](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-v2-ci.yml)
+[![Production Readiness](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-readiness.yml/badge.svg)](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-readiness.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Async_API-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Identity_Records-4169E1?logo=postgresql&logoColor=white)
@@ -416,7 +416,7 @@ Client polls same UUID
 
 ## Security architecture
 
-Production V2 introduces explicit controls around the verification path.
+Production V3 adds a hardened deployment boundary around the verification path, including automatic TLS ingress, generated production secrets, internal-only data services, Prometheus/Grafana observability, database backups, production configuration validation and a full-stack smoke-test release gate.
 
 ### Platform administration
 
@@ -684,26 +684,15 @@ The repository is best described as a:
 ✓ Authorised biometric integration boundary
 ```
 
-### External prerequisites for live Aadhaar authentication
+### Aadhaar ecosystem activation
 
-Some capabilities cannot be created by application code alone.
+The repository is engineered so external Aadhaar trust integrations are activation steps rather than architectural rewrites.
 
-Before genuine live Aadhaar biometric authentication can be enabled, a deployment needs the relevant authorised ecosystem integration, for example:
+**Aadhaar App / OVSE:** production configuration now includes organisation name, registered domain, HTTPS callback URL, public signing certificate, optional application ID and integration pathway. After UIDAI registration, the approved callback/QR contract can be connected behind this boundary.
 
-```text
-AUA / Sub-AUA relationship
-Authorised provider
-ASA connectivity
-Registered Device / Face RD integration
-Production credentials
-Provider API contract
-```
+**Authorised Aadhaar authentication:** the provider adapter supports HTTPS, private CA trust, optional bearer credentials, mTLS client certificate/key, timeouts, redirect blocking and strict provider-result validation. Activation requires the authorised provider's endpoint, certificate/credential material and exact transaction contract.
 
-Until then:
-
-```env
-BIOMETRIC_PROVIDER=disabled
-```
+No source-code change should be required for ordinary secret/domain rotation; provider-specific mapping is isolated to the integration adapter.
 
 ---
 
@@ -721,9 +710,16 @@ BIOMETRIC_PROVIDER=disabled
 | Multi-tenant API | ✅ Implemented |
 | Batch verification | ✅ Implemented |
 | Source deletion after processing | ✅ Default enabled |
-| Production custom QR trust | ⚠️ Disabled by default |
-| Live Aadhaar biometric authentication | ⚠️ Requires authorised external provider |
-| Production legal/entity onboarding | ⚠️ Deployment responsibility |
+| Aadhaar Offline ZIP/XML trust path | ✅ Implemented |
+| Aadhaar App / OVSE deployment contract | ✅ Production configuration boundary implemented |
+| Authorised biometric provider adapter | ✅ HTTPS + mTLS-capable, fail-closed |
+| Automatic TLS ingress | ✅ Caddy production profile |
+| Production secret generation/validation | ✅ Implemented |
+| Prometheus + Grafana observability | ✅ Implemented |
+| PostgreSQL backup retention | ✅ Implemented |
+| Full-stack production smoke test | ✅ CI release gate |
+| UIDAI OVSE registration credentials | 🔐 Activated per deploying registered entity |
+| AUA/Sub-AUA provider credentials | 🔐 Activated per authorised provider agreement |
 
 ---
 
@@ -801,13 +797,19 @@ git clone https://github.com/Tashima-Tarsh/aadhaar-verification-engine.git
 cd aadhaar-verification-engine
 ```
 
-### 2. Create environment configuration
+### 2. Generate production configuration
+
+For an internet-facing production deployment:
 
 ```bash
-cp .env.example .env
+python scripts/generate_production_env.py \
+  --domain identity.example.com \
+  --email security@example.com
 ```
 
-Configure production-quality values for:
+For development only, `.env.example` remains available.
+
+The production generator creates strong random secrets for:
 
 ```env
 POSTGRES_PASSWORD=
@@ -830,11 +832,13 @@ CORS_ORIGINS=
 TRUSTED_HOSTS=
 ```
 
-### 3. Start
+### 3. Start the hardened production stack
 
 ```bash
-docker compose up -d --build
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
 ```
+
+Only the TLS reverse proxy is internet-facing. PostgreSQL, Redis, MinIO, API/worker internals and monitoring traffic remain on private Docker networks.
 
 The API container applies:
 
@@ -843,6 +847,20 @@ alembic upgrade head
 ```
 
 before application startup.
+
+---
+
+## Production release gate
+
+Before promoting a release, run:
+
+```bash
+sh scripts/production_smoke_test.sh
+```
+
+The GitHub `production-readiness` workflow additionally enforces backend compilation, critical lint, Bandit security scanning, V2 regression tests, frontend production build, production Compose validation and the full-stack smoke test.
+
+See [Production Readiness](docs/PRODUCTION_READINESS.md).
 
 ---
 
@@ -1001,10 +1019,10 @@ without changing the core trust model.
 
 ## Project status
 
-**Version:** 2.0  
+**Version:** 3.0  
 **Category:** Identity Verification Infrastructure  
 **Primary Credential:** Aadhaar  
-**Deployment Model:** Self-hosted / private infrastructure  
+**Deployment Model:** Self-hosted / private infrastructure with hardened TLS production profile  
 **Primary Trust Path:** Cryptographically signed Offline e-KYC  
 **Authentication Extension:** Authorised provider integration  
 **Source Retention:** Delete-after-processing available by default  
