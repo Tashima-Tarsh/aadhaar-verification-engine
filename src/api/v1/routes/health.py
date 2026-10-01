@@ -37,8 +37,7 @@ async def health_ready():
         checks["redis"] = "error"
 
     try:
-        storage._get_client().head_bucket(Bucket=settings.STORAGE_BUCKET)
-        checks["storage"] = "ok"
+        checks["storage"] = "ok" if storage.readiness_probe() else "error"
     except Exception:
         checks["storage"] = "error"
 
