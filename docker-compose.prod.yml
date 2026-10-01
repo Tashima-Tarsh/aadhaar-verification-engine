@@ -113,6 +113,8 @@ services:
       context: .
       dockerfile: docker/app.Dockerfile
     env_file: [.env.production]
+    volumes:
+      - ./secrets:/run/secrets:ro
     depends_on:
       db:
         condition: service_healthy
@@ -146,6 +148,8 @@ services:
       context: .
       dockerfile: docker/worker.Dockerfile
     env_file: [.env.production]
+    volumes:
+      - ./secrets:/run/secrets:ro
     depends_on:
       api:
         condition: service_healthy
