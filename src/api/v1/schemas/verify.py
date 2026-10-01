@@ -39,7 +39,7 @@ class AddressSchema(BaseModel):
     state: Optional[str] = None
     district: Optional[str] = None
     pincode: Optional[str] = None
-    status: AddressStatus
+    status: AddressStatus = AddressStatus.UNAVAILABLE
 
 
 class VerifyResponseSchema(BaseModel):

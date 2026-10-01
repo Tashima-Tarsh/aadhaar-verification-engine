@@ -16,6 +16,7 @@ export default function BatchPage() {
   const [files, setFiles] = useState<File[]>([])
   const [shareCode, setShareCode] = useState('')
   const [consent, setConsent] = useState(false)
+  const [purpose, setPurpose] = useState('IDENTITY_VERIFICATION')
   const [loading, setLoading] = useState(false)
   const [job, setJob] = useState<BatchJob | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -54,8 +55,8 @@ export default function BatchPage() {
     const form = new FormData()
     files.forEach((f) => form.append('files', f))
     form.append('consent_obtained', 'true')
-    form.append('consent_version', 'hotel-checkin-v1')
-    form.append('purpose', 'HOTEL_CHECKIN')
+    form.append('consent_version', 'identity-verification-v1')
+    form.append('purpose', purpose.trim() || 'IDENTITY_VERIFICATION')
     if (shareCode) form.append('password', shareCode)
 
     try {
@@ -110,6 +111,27 @@ export default function BatchPage() {
         />
       )}
 
+      <div className="space-y-2">
+        <label htmlFor="batch-purpose" className="text-sm font-medium text-gray-700">Verification purpose</label>
+        <input
+          id="batch-purpose"
+          type="text"
+          value={purpose}
+          onChange={(e) => setPurpose(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '_').slice(0, 64))}
+          list="batch-purpose-options"
+          className="w-full border rounded-xl px-4 py-3"
+          placeholder="IDENTITY_VERIFICATION"
+        />
+        <datalist id="batch-purpose-options">
+          <option value="IDENTITY_VERIFICATION" />
+          <option value="CUSTOMER_ONBOARDING" />
+          <option value="EMPLOYEE_VERIFICATION" />
+          <option value="VISITOR_ACCESS" />
+          <option value="HOTEL_CHECKIN" />
+          <option value="SERVICE_ACTIVATION" />
+        </datalist>
+      </div>
+
       <label className="flex gap-3 items-start border rounded-xl p-4 bg-white">
         <input
           type="checkbox"
@@ -118,8 +140,9 @@ export default function BatchPage() {
           className="mt-1"
         />
         <span className="text-sm text-gray-700">
-          Consent has been recorded for every guest represented in this batch for the stated
-          hotel check-in purpose, and each guest has been informed of the alternative ID route.
+          Consent has been recorded for every person represented in this batch for the stated
+          verification purpose, and each person has been informed of the applicable alternative
+          identification route.
         </span>
       </label>
 

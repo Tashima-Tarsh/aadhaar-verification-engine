@@ -19,11 +19,10 @@ export default function LoginPage() {
       const body = new URLSearchParams()
       body.set('username', tenant)
       body.set('password', apiKey)
-      const res = await axios.post('/api/v1/auth/token', body, {
+      await axios.post('/api/v1/auth/browser-login', body, {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        withCredentials: true,
       })
-      sessionStorage.setItem('access_token', res.data.access_token)
-      sessionStorage.setItem('refresh_token', res.data.refresh_token)
       setApiKey('')
       router.push('/upload')
     } catch (e: any) {
@@ -36,16 +35,16 @@ export default function LoginPage() {
   return (
     <div className="max-w-md mx-auto p-6 mt-12">
       <div className="bg-white border rounded-2xl p-6 shadow-sm">
-        <h1 className="text-2xl font-bold mb-2">Hotel Operator Login</h1>
+        <h1 className="text-2xl font-bold mb-2">Identity Operator Login</h1>
         <p className="text-sm text-gray-500 mb-6">
           Use the tenant name and API key issued by the platform administrator.
-          The API key is exchanged for a short-lived session token and is not retained in browser storage.
+          The API key is exchanged for an HttpOnly browser session and is never retained in browser-readable storage.
         </p>
         <form onSubmit={submit} className="space-y-4">
           <input
             value={tenant}
             onChange={(e) => setTenant(e.target.value)}
-            placeholder="Tenant / hotel name"
+            placeholder="Tenant / organisation name"
             className="w-full border rounded-xl px-4 py-3"
             autoComplete="username"
           />

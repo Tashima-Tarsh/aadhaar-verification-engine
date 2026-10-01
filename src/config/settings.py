@@ -1,9 +1,13 @@
+from pathlib import Path
 from typing import Optional
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    ENVIRONMENT: str = "development"
+
     DATABASE_URL: str
     REDIS_URL: str
     CELERY_CONCURRENCY: int = 4
@@ -24,7 +28,8 @@ class Settings(BaseSettings):
     PLATFORM_ADMIN_KEY: str
 
     API_PREFIX: str = "/api/v1"
-    APP_VERSION: str = "2.0.0"
+    APP_VERSION: str = "3.0.0"
+    DOCS_ENABLED: bool = True
     RATE_LIMIT_PER_MINUTE: int = 60
     MAX_SINGLE_UPLOAD_MB: int = 20
     MAX_BULK_UPLOAD_MB: int = 250
@@ -37,9 +42,21 @@ class Settings(BaseSettings):
     LIVENESS_ENABLED: bool = False
     ALLOW_LEGACY_CUSTOM_QR: bool = False
 
+    OVSE_ENABLED: bool = False
+    OVSE_ORGANIZATION_NAME: Optional[str] = None
+    OVSE_DOMAIN: Optional[str] = None
+    OVSE_CALLBACK_URL: Optional[str] = None
+    OVSE_PUBLIC_CERT_PATH: Optional[str] = None
+    OVSE_APPLICATION_ID: Optional[str] = None
+    OVSE_INTEGRATION_PATHWAY: str = "cross-device"
+
     BIOMETRIC_PROVIDER: str = "disabled"
     BIOMETRIC_PROVIDER_URL: Optional[str] = None
     BIOMETRIC_PROVIDER_TOKEN: Optional[str] = None
+    BIOMETRIC_PROVIDER_TIMEOUT_SECONDS: float = 20.0
+    BIOMETRIC_PROVIDER_CA_CERT: Optional[str] = None
+    BIOMETRIC_PROVIDER_CLIENT_CERT: Optional[str] = None
+    BIOMETRIC_PROVIDER_CLIENT_KEY: Optional[str] = None
 
     LOG_LEVEL: str = "INFO"
     SENTRY_DSN: Optional[str] = None
@@ -47,6 +64,50 @@ class Settings(BaseSettings):
     TRUSTED_HOSTS: str = "localhost,127.0.0.1"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @model_validator(mode="after")
+    def validate_production_configuration(self):
+        if self.ENVIRONMENT.lower() != "production":
+            return self
+
+        for name in ("JWT_SECRET", "ENCRYPTION_KEY", "PLATFORM_ADMIN_KEY"):
+            value = getattr(self, name, "")
+            if len(value) < 32 or "change_me" in value.lower():
+                raise ValueError(f"{name} must be a strong production secret (minimum 32 characters)")
+
+        if "*" in self.CORS_ORIGINS or "*" in self.TRUSTED_HOSTS:
+            raise ValueError("Wildcard CORS or trusted hosts are forbidden in production")
+
+        cert_path = Path(self.UIDAI_OFFLINE_XML_CERT_PATH)
+        if not cert_path.exists():
+            raise ValueError(
+                f"UIDAI offline verification certificate not found: {cert_path}"
+            )
+
+        if self.BIOMETRIC_PROVIDER.lower() != "disabled":
+            if not self.BIOMETRIC_PROVIDER_URL or not self.BIOMETRIC_PROVIDER_URL.startswith("https://"):
+                raise ValueError("Enabled biometric provider requires an HTTPS endpoint")
+            client_cert = bool(self.BIOMETRIC_PROVIDER_CLIENT_CERT)
+            client_key = bool(self.BIOMETRIC_PROVIDER_CLIENT_KEY)
+            if client_cert != client_key:
+                raise ValueError("Biometric mTLS client certificate and key must be configured together")
+
+        if self.OVSE_ENABLED:
+            required = {
+                "OVSE_ORGANIZATION_NAME": self.OVSE_ORGANIZATION_NAME,
+                "OVSE_DOMAIN": self.OVSE_DOMAIN,
+                "OVSE_CALLBACK_URL": self.OVSE_CALLBACK_URL,
+                "OVSE_PUBLIC_CERT_PATH": self.OVSE_PUBLIC_CERT_PATH,
+            }
+            missing = [name for name, value in required.items() if not value]
+            if missing:
+                raise ValueError(f"OVSE enabled but configuration is incomplete: {', '.join(missing)}")
+            if not str(self.OVSE_CALLBACK_URL).startswith("https://"):
+                raise ValueError("OVSE callback URL must use HTTPS")
+            if not Path(str(self.OVSE_PUBLIC_CERT_PATH)).exists():
+                raise ValueError("OVSE public certificate file does not exist")
+
+        return self
 
 
 settings = Settings()

@@ -25,6 +25,7 @@ export default function UploadPage() {
   const [file, setFile] = useState<File | null>(null)
   const [shareCode, setShareCode] = useState('')
   const [consent, setConsent] = useState(false)
+  const [purpose, setPurpose] = useState('IDENTITY_VERIFICATION')
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState<VerifyResult | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -67,10 +68,10 @@ export default function UploadPage() {
 
     const form = new FormData()
     form.append('file', file)
-    form.append('reference_id', `HOTEL-${Date.now()}`)
+    form.append('reference_id', `IDV-${Date.now()}`)
     form.append('consent_obtained', 'true')
-    form.append('consent_version', 'hotel-checkin-v1')
-    form.append('purpose', 'HOTEL_CHECKIN')
+    form.append('consent_version', 'identity-verification-v1')
+    form.append('purpose', purpose.trim() || 'IDENTITY_VERIFICATION')
     if (shareCode) form.append('password', shareCode)
 
     try {
@@ -94,7 +95,7 @@ export default function UploadPage() {
   return (
     <div className="max-w-2xl mx-auto p-6 space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-gray-900">Hotel Identity Verification</h1>
+        <h1 className="text-2xl font-bold text-gray-900">Aadhaar Identity Verification</h1>
         <p className="text-sm text-gray-500 mt-2">
           For backend verification, use Aadhaar Paperless Offline e-KYC ZIP/XML.
           Secure QR scanning must use the current UIDAI-approved scanner/integration path.
@@ -123,6 +124,28 @@ export default function UploadPage() {
         />
       )}
 
+      <div className="space-y-2">
+        <label htmlFor="purpose" className="text-sm font-medium text-gray-700">Verification purpose</label>
+        <input
+          id="purpose"
+          type="text"
+          value={purpose}
+          onChange={(e) => setPurpose(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '_').slice(0, 64))}
+          list="verification-purpose-options"
+          className="w-full border rounded-xl px-4 py-3"
+          placeholder="IDENTITY_VERIFICATION"
+        />
+        <datalist id="verification-purpose-options">
+          <option value="IDENTITY_VERIFICATION" />
+          <option value="CUSTOMER_ONBOARDING" />
+          <option value="EMPLOYEE_VERIFICATION" />
+          <option value="VISITOR_ACCESS" />
+          <option value="HOTEL_CHECKIN" />
+          <option value="SERVICE_ACTIVATION" />
+          <option value="SELF_TEST" />
+        </datalist>
+      </div>
+
       <label className="flex gap-3 items-start border rounded-xl p-4 bg-white">
         <input
           type="checkbox"
@@ -131,8 +154,8 @@ export default function UploadPage() {
           className="mt-1"
         />
         <span className="text-sm text-gray-700">
-          The guest has been informed that Aadhaar is being used for hotel check-in identity
-          verification, has provided explicit consent, and has been informed of the permitted
+          The person being verified has been informed of the stated Aadhaar verification
+          purpose, has provided explicit consent, and has been informed of the applicable
           alternative identification route.
         </span>
       </label>

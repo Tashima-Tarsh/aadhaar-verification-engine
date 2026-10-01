@@ -2,7 +2,7 @@ import secrets
 import uuid
 
 import redis.asyncio as redis_async
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -24,55 +24,49 @@ from src.utils.crypto import AuthHandler
 
 router = APIRouter()
 
+ACCESS_COOKIE = "id_access"
+REFRESH_COOKIE = "id_refresh"
+CSRF_COOKIE = "id_csrf"
+CSRF_HEADER = "X-CSRF-Token"
+
 
 class RefreshBody(BaseModel):
     refresh_token: str
 
 
-@router.post("/auth/token", response_model=TokenSchema)
-async def login(
-    form: OAuth2PasswordRequestForm = Depends(),
-    db: AsyncSession = Depends(get_db),
-):
+async def _authenticate_tenant(username: str, password: str, db: AsyncSession) -> Tenant:
     result = await db.execute(
-        select(Tenant).where(Tenant.name == form.username, Tenant.is_active.is_(True))
+        select(Tenant).where(Tenant.name == username, Tenant.is_active.is_(True))
     )
     tenant = result.scalar_one_or_none()
     if not tenant or not secrets.compare_digest(
-        hash_api_key(form.password), tenant.api_key_hash
+        hash_api_key(password), tenant.api_key_hash
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
-
-    return {
-        "access_token": create_access_token(str(tenant.id)),
-        "refresh_token": create_refresh_token(str(tenant.id)),
-        "token_type": "bearer",
-    }
+    return tenant
 
 
-@router.post("/auth/refresh", response_model=TokenSchema)
-async def refresh_token(
-    body: RefreshBody,
-    db: AsyncSession = Depends(get_db),
-):
-    payload = AuthHandler.decode_token(body.refresh_token)
+async def _rotate_refresh(raw_refresh_token: str, db: AsyncSession) -> tuple[Tenant, str, str]:
+    payload = AuthHandler.decode_token(raw_refresh_token)
     if not payload or payload.get("type") != "refresh" or not payload.get("jti"):
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
     try:
         redis = redis_async.from_url(settings.REDIS_URL, decode_responses=True)
-        ttl = max(settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, 60)
-        accepted = await redis.set(
-            f"refresh-used:{payload['jti']}",
-            "1",
-            ex=ttl,
-            nx=True,
-        )
-        await redis.aclose()
+        try:
+            ttl = max(settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, 60)
+            accepted = await redis.set(
+                f"refresh-used:{payload['jti']}",
+                "1",
+                ex=ttl,
+                nx=True,
+            )
+        finally:
+            await redis.aclose()
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -94,11 +88,134 @@ async def refresh_token(
     if not tenant:
         raise HTTPException(status_code=401, detail="Tenant not found")
 
+    return (
+        tenant,
+        create_access_token(str(tenant.id)),
+        create_refresh_token(str(tenant.id)),
+    )
+
+
+def _cookie_secure() -> bool:
+    return settings.ENVIRONMENT.lower() == "production"
+
+
+def _set_browser_session(response: Response, access_token: str, refresh_token: str) -> None:
+    secure = _cookie_secure()
+    csrf_token = secrets.token_urlsafe(32)
+
+    response.set_cookie(
+        ACCESS_COOKIE,
+        access_token,
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/",
+    )
+    response.set_cookie(
+        REFRESH_COOKIE,
+        refresh_token,
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/",
+    )
+    response.set_cookie(
+        CSRF_COOKIE,
+        csrf_token,
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        httponly=False,
+        secure=secure,
+        samesite="strict",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+
+
+def _require_csrf(request: Request) -> None:
+    cookie_value = request.cookies.get(CSRF_COOKIE)
+    header_value = request.headers.get(CSRF_HEADER)
+    if (
+        not cookie_value
+        or not header_value
+        or not secrets.compare_digest(cookie_value, header_value)
+    ):
+        raise HTTPException(status_code=403, detail="CSRF validation failed")
+
+
+def _clear_browser_session(response: Response) -> None:
+    secure = _cookie_secure()
+    for name in (ACCESS_COOKIE, REFRESH_COOKIE, CSRF_COOKIE):
+        response.delete_cookie(name, path="/", secure=secure, samesite="strict")
+    response.headers["Cache-Control"] = "no-store"
+
+
+@router.post("/auth/token", response_model=TokenSchema)
+async def login(
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    """Machine/client token exchange. Browser UI should use /auth/browser-login."""
+    tenant = await _authenticate_tenant(form.username, form.password, db)
     return {
         "access_token": create_access_token(str(tenant.id)),
         "refresh_token": create_refresh_token(str(tenant.id)),
         "token_type": "bearer",
     }
+
+
+@router.post("/auth/refresh", response_model=TokenSchema)
+async def refresh_token(
+    body: RefreshBody,
+    db: AsyncSession = Depends(get_db),
+):
+    """Rotate a machine/client refresh token."""
+    tenant, access_token, new_refresh_token = await _rotate_refresh(body.refresh_token, db)
+    return {
+        "access_token": access_token,
+        "refresh_token": new_refresh_token,
+        "token_type": "bearer",
+    }
+
+
+@router.post("/auth/browser-login")
+async def browser_login(
+    response: Response,
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange tenant credentials into a browser-only HttpOnly session."""
+    tenant = await _authenticate_tenant(form.username, form.password, db)
+    _set_browser_session(
+        response,
+        create_access_token(str(tenant.id)),
+        create_refresh_token(str(tenant.id)),
+    )
+    return {"authenticated": True, "tenant_id": str(tenant.id)}
+
+
+@router.post("/auth/browser-refresh")
+async def browser_refresh(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Rotate an HttpOnly browser session without exposing JWTs to JavaScript."""
+    _require_csrf(request)
+    raw_refresh = request.cookies.get(REFRESH_COOKIE)
+    if not raw_refresh:
+        raise HTTPException(status_code=401, detail="Browser refresh session is missing")
+    tenant, access_token, new_refresh_token = await _rotate_refresh(raw_refresh, db)
+    _set_browser_session(response, access_token, new_refresh_token)
+    return {"authenticated": True, "tenant_id": str(tenant.id)}
+
+
+@router.post("/auth/logout")
+async def browser_logout(request: Request, response: Response):
+    _require_csrf(request)
+    _clear_browser_session(response)
+    return {"authenticated": False}
 
 
 @router.post("/tenants", response_model=TenantResponseSchema, status_code=201)

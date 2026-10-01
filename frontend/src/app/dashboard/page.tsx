@@ -19,14 +19,14 @@ export default function Dashboard() {
   useEffect(() => {
     api.get('/reports/summary?days=30')
       .then((r) => setSummary(r.data))
-      .catch((e) => setError(e?.response?.status === 401 ? 'Sign in to view the hotel dashboard.' : 'Dashboard unavailable'))
+      .catch((e) => setError(e?.response?.status === 401 ? 'Sign in to view the identity dashboard.' : 'Dashboard unavailable'))
   }, [])
 
   return (
     <div className="max-w-5xl mx-auto p-6 space-y-6">
       <div className="flex items-end justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-gray-900">Hotel Identity Gateway</h1>
+          <h1 className="text-3xl font-bold text-gray-900">Aadhaar Identity Verification & Trust Gateway</h1>
           <p className="text-gray-500 mt-2">
             Consent-based Aadhaar offline credential verification with optional authorised biometric authentication.
           </p>
@@ -65,7 +65,7 @@ export default function Dashboard() {
 
       <div className="grid md:grid-cols-3 gap-4">
         <Link href="/upload" className="bg-white border rounded-xl p-5 hover:border-blue-400">
-          <h2 className="font-semibold">Verify guest credential</h2>
+          <h2 className="font-semibold">Verify Aadhaar credential</h2>
           <p className="text-sm text-gray-500 mt-2">Validate signed Offline e-KYC ZIP/XML with recorded consent.</p>
         </Link>
         <Link href="/results" className="bg-white border rounded-xl p-5 hover:border-blue-400">

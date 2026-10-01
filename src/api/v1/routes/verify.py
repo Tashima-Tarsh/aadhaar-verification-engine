@@ -15,6 +15,7 @@ from src.db.models import Tenant
 from src.db.repositories.verification_repo import VerificationRepository
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
+from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
 from src.workers.tasks import process_verification_task
 
 logger = logging.getLogger(__name__)
@@ -41,16 +42,16 @@ async def verify_aadhaar(
     reference_id: str = Form(..., max_length=128),
     password: Optional[str] = Form(None),
     consent_obtained: bool = Form(...),
-    consent_version: str = Form("hotel-checkin-v1", max_length=32),
-    purpose: str = Form("HOTEL_CHECKIN", max_length=64),
+    consent_version: str = Form("identity-verification-v1", max_length=32),
+    purpose: str = Form("IDENTITY_VERIFICATION", max_length=64),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    """Submit an Aadhaar credential for consent-based hotel identity verification."""
+    """Submit an Aadhaar credential for consent-based identity verification."""
     if not consent_obtained:
         raise HTTPException(
             status_code=400,
-            detail="Explicit guest consent is required before Aadhaar offline verification",
+            detail="Explicit subject consent is required before Aadhaar offline verification",
         )
 
     repo = VerificationRepository(db)
@@ -64,17 +65,22 @@ async def verify_aadhaar(
             "processing_time_ms": existing.result.processing_time_ms if existing.result else 0,
         }
 
-    file_bytes = await file.read()
     max_bytes = settings.MAX_SINGLE_UPLOAD_MB * 1024 * 1024
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Empty upload")
-    if len(file_bytes) > max_bytes:
+    try:
+        file_bytes = await read_upload_limited(file, max_bytes)
+    except UploadLimitExceeded as exc:
         raise HTTPException(
             status_code=413,
             detail=f"File too large (max {settings.MAX_SINGLE_UPLOAD_MB} MB)",
-        )
+        ) from exc
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Empty upload")
 
     source_type = _detect_source_type(file.content_type or "", file.filename or "")
+    try:
+        validate_source_signature(file_bytes, source_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
     if source_type == "OFFLINE_EKYC_ZIP" and not password:
         raise HTTPException(status_code=400, detail="Offline e-KYC share code is required")
 
@@ -189,7 +195,7 @@ def _response_from_request(request):
                 "dob": r.dob,
                 "gender": r.gender,
                 "masked_aadhaar": r.masked_uid,
-                "address": r.address_json,
+                "address": r.address_json or None,
                 "risk_score": r.risk_score or "NOT_APPLICABLE",
                 "liveness_result": r.liveness_result,
                 "image_quality_score": r.image_quality_score,

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -17,7 +18,7 @@ from src.utils.storage import StorageManager
 from src.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-_HEARTBEAT_FILE = Path("/tmp/worker_healthy")
+_HEARTBEAT_FILE = Path(tempfile.gettempdir()) / "worker_healthy"
 
 
 def _heartbeat_loop():
@@ -165,6 +166,7 @@ def process_verification_task(
         return asyncio.run(_run())
     except Exception as exc:
         logger.exception("Task failed for %s", reference_id)
+        error_message = str(exc)[:1000]
 
         if self.request.retries >= self.max_retries:
             async def _mark_failed():
@@ -184,7 +186,7 @@ def process_verification_task(
                                 {
                                     "request_id": UUID(request_id),
                                     "event_type": "WORKER_RETRIES_EXHAUSTED",
-                                    "event_metadata": {"error": str(exc)[:1000]},
+                                    "event_metadata": {"error": error_message},
                                 }
                             )
                         await _refresh_bulk_progress(session, UUID(request_id))
