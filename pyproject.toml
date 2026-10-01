@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aadhaar-verification-platform"
-version = "2.0.0"
-description = "Consent-based hotel identity verification gateway for Aadhaar offline credentials"
+version = "3.0.0"
+description = "Aadhaar identity verification and trust gateway"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.111.0",
@@ -41,6 +41,7 @@ dependencies = [
 
     "structlog>=24.1.0",
     "sentry-sdk[fastapi]>=2.0.0",
+    "prometheus-client>=0.21.0",
     "python-dotenv>=1.0.0",
     "aiofiles>=23.2.1",
     "pandas>=2.2.0",
