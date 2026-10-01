@@ -15,6 +15,7 @@ from src.db.models import Tenant
 from src.db.repositories.verification_repo import VerificationRepository
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
+from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
 from src.workers.tasks import process_verification_task
 
 logger = logging.getLogger(__name__)
@@ -64,17 +65,22 @@ async def verify_aadhaar(
             "processing_time_ms": existing.result.processing_time_ms if existing.result else 0,
         }
 
-    file_bytes = await file.read()
     max_bytes = settings.MAX_SINGLE_UPLOAD_MB * 1024 * 1024
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Empty upload")
-    if len(file_bytes) > max_bytes:
+    try:
+        file_bytes = await read_upload_limited(file, max_bytes)
+    except UploadLimitExceeded as exc:
         raise HTTPException(
             status_code=413,
             detail=f"File too large (max {settings.MAX_SINGLE_UPLOAD_MB} MB)",
-        )
+        ) from exc
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Empty upload")
 
     source_type = _detect_source_type(file.content_type or "", file.filename or "")
+    try:
+        validate_source_signature(file_bytes, source_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
     if source_type == "OFFLINE_EKYC_ZIP" and not password:
         raise HTTPException(status_code=400, detail="Offline e-KYC share code is required")
 
