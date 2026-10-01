@@ -16,6 +16,7 @@ from src.db.models import BulkJob, Tenant, VerificationRequest
 from src.db.repositories.verification_repo import VerificationRepository
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
+from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
 from src.workers.tasks import process_verification_task
 
 logger = logging.getLogger(__name__)
@@ -73,17 +74,22 @@ async def submit_bulk(
     batch_max = settings.MAX_BULK_UPLOAD_MB * 1024 * 1024
 
     for file in files:
-        raw = await file.read()
+        try:
+            raw = await read_upload_limited(file, per_file_max)
+        except UploadLimitExceeded as exc:
+            raise HTTPException(status_code=413, detail=f"File too large: {file.filename}") from exc
         if not raw:
             raise HTTPException(status_code=400, detail=f"Empty file: {file.filename}")
-        if len(raw) > per_file_max:
-            raise HTTPException(status_code=413, detail=f"File too large: {file.filename}")
 
         total_bytes += len(raw)
         if total_bytes > batch_max:
             raise HTTPException(status_code=413, detail="Batch upload size limit exceeded")
 
         source_type = _source_type(file)
+        try:
+            validate_source_signature(raw, source_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=f"{file.filename}: {exc}") from exc
         if source_type == "OFFLINE_EKYC_ZIP" and not password:
             raise HTTPException(status_code=400, detail="Share code is required for e-KYC ZIP")
 
