@@ -1,494 +1,1018 @@
-# Aadhaar Offline Verification, Risk & Identity Intelligence Platform
+# Aadhaar Identity Verification & Trust Gateway
 
-> **Enterprise identity infrastructure for regulated financial institutions — built offline-first, designed for scale, architected for compliance.**
+> **Verify the credential. Authenticate the person. Preserve the evidence.**
+
+[![Production V2 CI](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-v2-ci.yml/badge.svg)](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-v2-ci.yml)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Async_API-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Identity_Records-4169E1?logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Deployable-2496ED?logo=docker&logoColor=white)
+
+A production-oriented, self-hostable identity verification platform for **consent-based Aadhaar credential verification** and **authorised identity authentication**.
+
+The platform is designed to sit behind enterprise applications, digital onboarding flows, kiosks, visitor systems, CRMs, PMS platforms, workforce systems, service portals and custom applications as a reusable **identity trust layer**.
 
 ---
 
-## What This Platform Is
+## Why this exists
 
-This is a **production-ready identity verification engine** purpose-built for fintech, NBFC, microfinance, insurance, and lending institutions operating in the Indian regulatory environment.
+Identity systems often collapse three very different events into one generic “verified” result:
 
-The platform enables any enterprise system — CRM, LOS, onboarding portal, or mobile app — to verify Aadhaar identity in real time, without ever transmitting citizen data to UIDAI or any external server. Every verification happens entirely inside your own infrastructure boundary.
+```text
+DOCUMENT PROCESSED
+        ≠
+CREDENTIAL VERIFIED
+        ≠
+PERSON AUTHENTICATED
+```
 
-It is not a wrapper around a third-party API. It is a full-stack, self-contained identity intelligence engine.
+This project keeps those trust states separate.
+
+A document may be readable without being authentic.
+
+A credential may be authentic without proving that the person presenting it is the credential holder.
+
+A person should only be marked authenticated when stronger, authorised evidence supports that conclusion.
+
+That distinction is the foundation of the architecture.
 
 ---
 
-## What It Achieves
+## Product purpose
 
-| Business Objective | How the Platform Delivers |
+The **Aadhaar Identity Verification & Trust Gateway** provides a reusable verification layer for organisations that need to establish Aadhaar credential authenticity and maintain a clear audit trail of how an identity decision was reached.
+
+It can support permitted workflows such as:
+
+- customer onboarding
+- employee and contractor onboarding
+- visitor management
+- hospitality and travel check-in
+- account registration and service activation
+- assisted verification counters
+- self-service kiosks
+- enterprise access workflows
+- vendor verification
+- financial-services onboarding
+- insurance and lending workflows
+- digital-platform identity checks
+- custom public- or private-sector service flows
+
+The engine is deliberately **purpose-neutral**. The deploying organisation remains responsible for ensuring that its specific Aadhaar use case, consent flow and authentication model are permitted and correctly implemented.
+
+---
+
+## Core trust model
+
+```text
+                         IDENTITY REQUEST
+                               │
+                               ▼
+                     Consent + Purpose
+                               │
+                               ▼
+                      Aadhaar Credential
+                               │
+                               ▼
+                  Cryptographic Verification
+                               │
+                  ┌────────────┴────────────┐
+                  │                         │
+               INVALID                    VALID
+                  │                         │
+                  ▼                         ▼
+          INVALID_SIGNATURE       CREDENTIAL_VERIFIED
+                                            │
+                                            ▼
+                              Optional Authorised Auth
+                                            │
+                    ┌───────────────────────┼───────────────────────┐
+                    │                       │                       │
+                  FACE                FINGERPRINT                IRIS
+                    │                       │                       │
+                    └───────────────────────┼───────────────────────┘
+                                            │
+                                            ▼
+                                   AUA / Sub-AUA Gateway
+                                            │
+                                            ▼
+                                  Authorised Auth Result
+                                            │
+                                            ▼
+                                  IDENTITY_AUTHENTICATED
+```
+
+---
+
+## What the platform does
+
+### 1. Aadhaar Offline e-KYC verification
+
+The primary backend trust path supports **Aadhaar Paperless Offline e-KYC ZIP/XML**.
+
+The engine can:
+
+- accept an Offline e-KYC package
+- use the user-provided Share Code
+- securely extract XML
+- parse signed identity attributes
+- validate XML digital signatures
+- detect tampering
+- reject unsigned or invalid credentials
+- extract available identity fields
+- derive a masked Aadhaar representation
+- extract the embedded photo where available
+- persist structured verification evidence
+- return an explicit trust outcome
+
+Successful parsing alone does **not** produce a verified result.
+
+---
+
+### 2. Explicit identity outcomes
+
+The platform does not use one ambiguous success flag.
+
+Typical lifecycle states include:
+
+```text
+PENDING
+PROCESSING
+COMPLETED
+FAILED
+
+CREDENTIAL_VERIFIED
+INVALID_SIGNATURE
+INCONCLUSIVE
+QUEUE_ERROR
+
+IDENTITY_AUTHENTICATED
+```
+
+This makes it possible to distinguish technical completion from identity trust.
+
+---
+
+### 3. Consent and purpose evidence
+
+Each verification can record:
+
+- tenant / requesting organisation
+- verification purpose
+- consent status
+- consent timestamp
+- consent version
+- external reference ID
+- credential-verification result
+- authentication method
+- final identity outcome
+
+Example purposes may include:
+
+```text
+CUSTOMER_ONBOARDING
+EMPLOYEE_VERIFICATION
+VISITOR_ACCESS
+HOTEL_CHECKIN
+SERVICE_ACTIVATION
+```
+
+The core engine is not hard-wired to any one industry.
+
+---
+
+### 4. Privacy-first source retention
+
+The default configuration is designed to minimise unnecessary Aadhaar document retention.
+
+```env
+DELETE_SOURCE_AFTER_PROCESSING=true
+```
+
+The platform can delete the uploaded Aadhaar source object after processing while retaining only the verification result and audit evidence required by the deployment policy.
+
+The default design principle is:
+
+```text
+Purpose Limitation
+        +
+Consent Evidence
+        +
+Data Minimisation
+        +
+Masked Identity
+        +
+Minimal Source Retention
+        +
+Auditable Trust Decisions
+```
+
+---
+
+### 5. Authorised identity authentication boundary
+
+The platform includes an integration boundary for:
+
+```text
+FACE
+FINGERPRINT
+IRIS
+OTP
+```
+
+It deliberately does **not** manufacture Aadhaar biometric authentication locally.
+
+The intended architecture is:
+
+```text
+Enterprise Application
+        │
+        ▼
+Aadhaar Identity Gateway
+        │
+        ▼
+Authorised Authentication Provider
+        │
+        ▼
+AUA / Sub-AUA / ASA Infrastructure
+        │
+        ▼
+Authorised Authentication Result
+```
+
+Only a successful response from a configured authorised provider can elevate:
+
+```text
+CREDENTIAL_VERIFIED
+```
+
+to:
+
+```text
+IDENTITY_AUTHENTICATED
+```
+
+If no authorised provider has been configured:
+
+```env
+BIOMETRIC_PROVIDER=disabled
+```
+
+the system fails closed rather than pretending a biometric match occurred.
+
+---
+
+## Designed for multiple sectors
+
+### Enterprise identity
+
+- employee verification
+- vendor verification
+- contractor onboarding
+- visitor management
+- facility-access workflows
+
+### Financial services
+
+- customer onboarding
+- lending workflows
+- insurance onboarding
+- identity checks within regulated KYC processes
+
+### Travel and hospitality
+
+- hotel and resort check-in
+- guest houses
+- serviced apartments
+- travel-platform verification
+
+### Digital platforms
+
+- user registration
+- account recovery
+- high-trust actions
+- marketplace verification
+- service activation
+
+### Physical verification
+
+- reception desks
+- kiosks
+- visitor gates
+- service centres
+- assisted verification counters
+
+---
+
+## System architecture
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│                     CLIENT APPLICATIONS                     │
+│                                                             │
+│ Web │ Mobile │ CRM │ PMS │ HRMS │ Kiosk │ Custom Platform  │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│            AADHAAR IDENTITY VERIFICATION GATEWAY            │
+│                                                             │
+│ Tenant Isolation │ Auth │ Consent │ Purpose │ Rate Limiting │
+│ Idempotency │ Request Lifecycle │ Audit │ Reporting         │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+               ┌───────────┴───────────┐
+               │                       │
+               ▼                       ▼
+┌──────────────────────────┐  ┌───────────────────────────────┐
+│ OFFLINE CREDENTIAL TRUST │  │ AUTHORISED AUTHENTICATION    │
+│                          │  │                               │
+│ Offline e-KYC ZIP/XML    │  │ Face                          │
+│ Share Code               │  │ Fingerprint                   │
+│ Secure XML Parsing       │  │ Iris                          │
+│ XML Digital Signature    │  │ OTP                           │
+│ UIDAI Trust Material     │  │ External AUA/Sub-AUA Gateway │
+└─────────────┬────────────┘  └──────────────┬────────────────┘
+              │                              │
+              ▼                              ▼
+    CREDENTIAL_VERIFIED           IDENTITY_AUTHENTICATED
+              │                              │
+              └──────────────┬───────────────┘
+                             ▼
+                   ┌───────────────────┐
+                   │ EVIDENCE + AUDIT  │
+                   │                   │
+                   │ PostgreSQL        │
+                   │ Verification Log  │
+                   │ Trust Outcome     │
+                   └───────────────────┘
+```
+
+---
+
+## Technology stack
+
+| Layer | Technology |
 |---|---|
-| Regulatory compliance (DPDP Act, IT Act, UIDAI Offline KYC guidelines) | 100% offline — zero data egress to UIDAI or any third party |
-| KYC automation at scale | Async queue processes 5,000+ documents per day per worker cluster |
-| Fraud prevention | Cryptographic QR signature verification + 6-signal weighted risk scoring |
-| CRM / LOS integration | REST API + HMAC-signed webhook callbacks + presigned S3 URLs for direct upload |
-| Full auditability | Immutable audit log for every verification event with timestamps |
-| Multi-tenant SaaS operations | API-key and JWT auth per tenant with isolated data boundaries |
-| Operational visibility | Operator dashboard with live stats, risk distribution, and CSV export |
+| API | FastAPI |
+| Runtime | Python 3.11 |
+| Database | PostgreSQL |
+| ORM | SQLAlchemy Async |
+| Migrations | Alembic |
+| Task Queue | Celery |
+| Queue / Session Backend | Redis |
+| Object Storage | MinIO / S3-compatible |
+| Secure XML Parsing | lxml |
+| ZIP Processing | pyzipper / zipfile |
+| Cryptography | Python `cryptography` |
+| Authentication | API Key + JWT |
+| Frontend | Next.js |
+| Containers | Docker |
+| Local Orchestration | Docker Compose |
+| CI | GitHub Actions |
 
 ---
 
-## Technology Stack
+## Multi-tenant identity infrastructure
 
-### Core Platform
+Every verification belongs to a tenant.
 
-| Layer | Technology | Purpose |
-|---|---|---|
-| API Framework | FastAPI 0.111 + Uvicorn | High-throughput async REST API with OpenAPI docs |
-| Language | Python 3.11 | Fully async, type-safe |
-| Database | PostgreSQL 15 + asyncpg | Immutable verification records + audit logs |
-| ORM | SQLAlchemy 2.0 (async) | Repository pattern, connection pooling |
-| Schema Validation | Pydantic v2 | Strict request/response contracts |
-| DB Migrations | Alembic | Zero-downtime schema versioning |
+Database-level idempotency is enforced with:
 
-### Document Intelligence
-
-| Component | Technology | Capability |
-|---|---|---|
-| Image Preprocessing | OpenCV + Pillow + scikit-image + deskew | CLAHE contrast enhancement, auto-deskew, denoising, morphological cleanup |
-| QR Decoding | pyzbar + zxing-cpp + QReader ML | Multi-engine cascade — handles blurred, rotated, cropped, low-resolution QR codes |
-| PDF Processing | PyMuPDF + pikepdf | Password-protected eAadhaar PDF decrypt + QR frame extraction |
-| XML Processing | pyzipper + lxml | AES-256 eAadhaar ZIP decrypt + XXE-safe XML parsing |
-| Signature Validation | cryptography (RSA-SHA256) | UIDAI public key offline signature verification — V1 and V2 QR formats |
-| Address Intelligence | Custom normalizer | State abbreviation resolution, pincode validation, completeness scoring |
-| Liveness Detection | DeepFace + OpenCV Haar cascade | Optional face match between selfie and document photo |
-
-### Infrastructure
-
-| Component | Technology | Purpose |
-|---|---|---|
-| Task Queue | Celery 5 + Redis | Async verification, exponential retry, Dead Letter Queue |
-| Object Storage | MinIO / AWS S3 | Document storage with presigned upload + download URLs |
-| Auth | JWT (python-jose) + API Key (HMAC-SHA256) | Dual-mode tenant authentication |
-| Encryption | Fernet (AES-128-CBC) | Field-level encryption for document passwords at rest |
-| Webhook Signing | HMAC-SHA256 (X-Hub-Signature-256) | Tamper-proof CRM/LOS callbacks |
-| Automation | n8n | Success / failure / high-risk escalation workflow triggers |
-| Frontend | Next.js 14 + Tailwind CSS + Recharts + TanStack Query | Operator dashboard with live polling |
-| Logging | structlog + Sentry | Structured JSON logs + error tracking with full context |
-| Containers | Docker + Docker Compose | Reproducible full-stack deployment |
-
----
-
-## Platform Architecture
-
+```text
+UNIQUE(tenant_id, reference_id)
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        CLIENT SYSTEMS                           │
-│          CRM  │  LOS  │  Mobile App  │  Onboarding Portal      │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ REST API  /  Presigned S3 Upload
-┌──────────────────────────▼──────────────────────────────────────┐
-│                     API GATEWAY  (FastAPI)                       │
-│  /api/v1/verify  │  /api/v1/batch  │  /api/v1/auth  │  /health  │
-│        JWT + API Key Auth  │  Rate Limiting  │  Request ID       │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-          ┌────────────────▼────────────────┐
-          │     CELERY TASK QUEUE (Redis)    │
-          │   aadhaar_verification queue     │
-          │   aadhaar_dlq  (dead letter)     │
-          └────────────────┬────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────────────────┐
-│                    VERIFICATION ENGINE                           │
-│                                                                  │
-│  ┌──────────────┐  ┌─────────────┐  ┌────────────────────────┐ │
-│  │ Preprocessor │→ │ QR Decoder  │→ │  Signature Validator   │ │
-│  │ CLAHE+deskew │  │  3-lib      │  │  UIDAI RSA-SHA256      │ │
-│  └──────────────┘  │  cascade    │  └────────────────────────┘ │
-│                    └─────────────┘                              │
-│  ┌──────────────┐  ┌─────────────┐  ┌────────────────────────┐ │
-│  │  Doc Parser  │  │ Risk Scorer │  │  Liveness  (optional)  │ │
-│  │  PDF/XML/ZIP │  │  6-signal   │  │  DeepFace + Haar       │ │
-│  └──────────────┘  └─────────────┘  └────────────────────────┘ │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-     ┌─────────────────────▼─────────────────────┐
-     │           DATA PERSISTENCE                  │
-     │   PostgreSQL (records + audit logs)          │
-     │   MinIO / S3 (document store)               │
-     └─────────────────────┬─────────────────────┘
-                           │  Webhook  (HMAC-signed)
-     ┌─────────────────────▼─────────────────────┐
-     │      CRM CALLBACK  +  n8n WORKFLOWS        │
-     │   Success  │  Failure  │  High-Risk Alert  │
-     └────────────────────────────────────────────┘
+
+This prevents the same tenant reference from silently creating multiple independent identity decisions.
+
+The API creates the verification record once, and the worker processes that same request UUID.
+
+```text
+Client
+  │
+  ▼
+POST /verify
+  │
+  ▼
+Create VerificationRequest
+  │
+  ▼
+Return Request UUID
+  │
+  ▼
+Celery receives same UUID
+  │
+  ▼
+Verification Engine
+  │
+  ▼
+Persist Result
+  │
+  ▼
+Client polls same UUID
 ```
 
 ---
 
-## Plug-In / Plug-Out Module Design
+## Security architecture
 
-The platform is architected as **independently toggleable modules**. Every component beyond the core engine is optional. Enable exactly what your deployment requires — nothing more.
+Production V2 introduces explicit controls around the verification path.
 
-### Module Registry
+### Platform administration
 
-| Module | Default State | How to Toggle | External Dependency |
-|---|---|---|---|
-| Core Verification (QR / PDF / XML) | Always On | Cannot be disabled — this is the engine | None |
-| Bulk Processing (Celery workers) | On | Omit worker service from compose | Redis |
-| Liveness Detection | Off | `LIVENESS_ENABLED=true` + install extra | None (bundled model) |
-| Webhook Callbacks | Off | Set `webhook_url` on tenant record | Your HTTP endpoint |
-| n8n Workflow Automation | Off | Start `n8n` compose service | n8n container |
-| MinIO (local object storage) | On | Point to AWS S3 via env vars | AWS credentials |
-| Frontend Dashboard | Off | Start `frontend` compose service | Node 18 |
-| Sentry Error Tracking | Off | Set `SENTRY_DSN` env var | Sentry DSN |
+Tenant creation and API-key rotation require platform-administrator authentication.
 
-### Enabling a Module
+### Tenant authentication
 
-**Liveness Detection** — face match between selfie and document photo:
-```bash
-pip install ".[liveness]"    # installs deepface + tf-keras
-# then in .env:
-LIVENESS_ENABLED=true
+Server integrations can authenticate with tenant API keys.
+
+### Browser/operator sessions
+
+Short-lived JWT access tokens are supported for operator-facing flows.
+
+### Refresh-token rotation
+
+Refresh tokens include unique token identifiers and are consumed once through Redis-backed rotation.
+
+### Rate limiting
+
+Redis-backed request throttling is built into the API layer.
+
+### Storage isolation
+
+Identity documents use tenant-specific object paths.
+
+Storage failures fail closed rather than leaving a fake successful queue state.
+
+### Webhook controls
+
+Webhook delivery includes:
+
+- HTTPS enforcement
+- redirect blocking
+- loopback rejection
+- private-network rejection
+- link-local rejection
+- HMAC signing support
+
+### File-processing controls
+
+The processing path includes configurable limits for:
+
+- single-upload size
+- batch size
+- XML size
+- ZIP expansion ratio
+- PDF rendering complexity
+- supported document types
+
+---
+
+## Failure philosophy
+
+Identity infrastructure should fail closed.
+
+```text
+Unable to establish sufficient trust
+               =
+          Do not verify
 ```
 
-**Webhook Callbacks** — per-tenant HMAC-signed HTTP callbacks to your CRM:
-```bash
-POST /api/v1/tenants
-{
-  "name": "MyOrg",
-  "webhook_url": "https://your-crm.com/aadhaar/callback",
-  "webhook_secret": "your-32-char-hmac-secret"
-}
-```
-Every completed verification POSTs a signed payload to that URL with header `X-Hub-Signature-256`.
+Not:
 
-**n8n Automation** — trigger workflows on success, failure, or high-risk:
-```bash
-docker compose up n8n
-# Workflows auto-load from n8n/workflows/:
-#   workflow_success.json    — on COMPLETED
-#   workflow_failure.json    — on FAILED
-#   workflow_high_risk.json  — on risk_score = HIGH
+```text
+Data successfully extracted
+               =
+          Identity verified
 ```
 
-**AWS S3 instead of MinIO:**
+Examples:
+
+| Condition | Outcome |
+|---|---|
+| Invalid signature | Not verified |
+| Unsigned credential | Not verified |
+| Storage failure | Request rejected / failed |
+| Queue dispatch failure | Failed |
+| Unsupported trust path | Failed |
+| Biometric provider disabled | No biometric claim |
+| Duplicate tenant reference | Idempotent response |
+
+---
+
+## QR verification policy
+
+Legacy QR/image-processing components exist in the repository, but they are **not treated as the authoritative production trust path by default**.
+
 ```env
-STORAGE_ENDPOINT=           # leave blank — boto3 defaults to AWS
-STORAGE_ACCESS_KEY=AKIA...
-STORAGE_SECRET_KEY=...
-STORAGE_BUCKET=your-production-bucket
+ALLOW_LEGACY_CUSTOM_QR=false
 ```
 
-**Sentry:**
+The architecture intentionally distinguishes:
+
+```text
+QR decoding
+    ≠
+Authoritative credential verification
+```
+
+Production QR-based Aadhaar verification should be integrated through the applicable approved verification mechanism rather than silently promoting a custom decoder to a trusted authority.
+
+---
+
+## Batch verification
+
+Default batch limit:
+
 ```env
-SENTRY_DSN=https://abc123@o123456.ingest.sentry.io/789
+MAX_BULK_FILES=100
 ```
 
-### Disabling a Module
+Every item keeps its own:
 
-```bash
-# API-only mode (no background workers)
-docker compose up api db redis minio
+- request UUID
+- processing state
+- verification outcome
+- audit record
 
-# No frontend
-docker compose up api worker db redis minio
-
-# No n8n
-docker compose up api worker db redis minio frontend
-
-# Disable liveness at runtime
-LIVENESS_ENABLED=false
-```
+Bulk counters are recomputed from persisted request state so worker retries do not silently double-count completed items.
 
 ---
 
-## Principal Architect Setup Guide
+## API surface
 
-### Prerequisites
-
-| Requirement | Minimum Version | Notes |
+| Method | Endpoint | Purpose |
 |---|---|---|
-| Docker | 24.0 | Required for containerised deployment |
-| Docker Compose | 2.20 | Bundled with Docker Desktop |
-| Python | 3.11 | Local development only |
-| Node.js | 18 | Frontend local development only |
-| UIDAI Public Key | RSA-2048 PEM | Obtain from uidai.gov.in — place at `certs/uidai_auth.pem` |
+| POST | `/api/v1/auth/token` | Create authenticated tenant session |
+| POST | `/api/v1/auth/refresh` | Rotate refresh session |
+| POST | `/api/v1/tenants` | Platform-admin tenant provisioning |
+| POST | `/api/v1/tenants/{id}/regenerate-key` | Rotate tenant API key |
+| POST | `/api/v1/verify` | Submit Aadhaar credential |
+| GET | `/api/v1/verify/{id}/status` | Poll verification state |
+| GET | `/api/v1/verify/{id}/result` | Retrieve final result |
+| POST | `/api/v1/batch` | Submit multiple credentials |
+| GET | `/api/v1/batch/{id}/status` | Batch progress |
+| GET | `/api/v1/batch/{id}/results` | Batch results |
+| POST | `/api/v1/biometric/authenticate` | Authorised authentication gateway |
+| GET | `/api/v1/reports/summary` | Verification analytics |
+| GET | `/api/v1/reports/export/csv` | Tenant-scoped CSV export |
+| GET | `/health` | Service liveness |
+| GET | `/health/ready` | Dependency readiness |
 
 ---
 
-### Step 1 — Clone and Configure
+## Market position
+
+The identity market already includes mature KYC platforms providing combinations of OCR, PAN, DigiLocker, CKYC, AML, KYB, face matching, liveness and fraud tooling.
+
+This project is intentionally positioned differently.
+
+### Category
+
+**Identity Verification Infrastructure**
+
+### Product
+
+**Aadhaar Identity Verification & Trust Gateway**
+
+### Long-term category
+
+**Identity Trust Platform**
+
+The goal is not to recreate every feature of a generic hosted KYC suite.
+
+The differentiating architecture is the combination of:
+
+- self-hostable deployment
+- cryptographic credential trust before identity approval
+- explicit separation of processing, verification and authentication
+- privacy-oriented source retention
+- multi-tenant verification infrastructure
+- purpose-neutral core
+- fail-closed trust decisions
+- authorised biometric-provider boundary
+- integration-first API design
+
+The gateway can sit behind:
+
+```text
+CRM
+PMS
+HRMS
+LOS
+Mobile App
+Web Portal
+Kiosk
+Visitor System
+Custom Enterprise Application
+```
+
+without forcing those systems to become the identity-verification engine themselves.
+
+---
+
+## What makes this architecture distinct
+
+### Self-hostable
+
+The platform can run inside infrastructure controlled by the deploying organisation.
+
+### Cryptographic trust before approval
+
+Structured data extraction alone does not establish authenticity.
+
+### Explicit trust levels
+
+```text
+PROCESSED
+CREDENTIAL_VERIFIED
+IDENTITY_AUTHENTICATED
+```
+
+are separate states.
+
+### Privacy-oriented retention
+
+Source Aadhaar credentials can be deleted after processing.
+
+### Purpose-neutral core
+
+The engine is not coupled to one industry or onboarding workflow.
+
+### Multi-tenant
+
+A single deployment can support multiple applications or organisations while preserving tenant-level request boundaries.
+
+### No fake biometric trust
+
+Local image comparison is not represented as equivalent to authorised Aadhaar biometric authentication.
+
+### Integration-first
+
+The product is designed as infrastructure that can be embedded into larger systems instead of replacing them.
+
+---
+
+## Current product status
+
+The repository is best described as a:
+
+> **Production-oriented Aadhaar identity verification engine and integration platform.**
+
+### Implemented
+
+```text
+✓ FastAPI verification API
+✓ Multi-tenant architecture
+✓ Signed Offline e-KYC verification
+✓ Consent evidence
+✓ Explicit trust outcomes
+✓ PostgreSQL persistence
+✓ Redis / Celery processing
+✓ Batch verification
+✓ Idempotent request lifecycle
+✓ Audit trail
+✓ Source deletion policy
+✓ Webhook security controls
+✓ Protected tenant administration
+✓ JWT session handling
+✓ Rate limiting
+✓ Operator frontend
+✓ Docker deployment
+✓ Alembic migrations
+✓ GitHub CI
+✓ Authorised biometric integration boundary
+```
+
+### External prerequisites for live Aadhaar authentication
+
+Some capabilities cannot be created by application code alone.
+
+Before genuine live Aadhaar biometric authentication can be enabled, a deployment needs the relevant authorised ecosystem integration, for example:
+
+```text
+AUA / Sub-AUA relationship
+Authorised provider
+ASA connectivity
+Registered Device / Face RD integration
+Production credentials
+Provider API contract
+```
+
+Until then:
+
+```env
+BIOMETRIC_PROVIDER=disabled
+```
+
+---
+
+## Production status
+
+| Component | Status |
+|---|---|
+| Backend installation | ✅ Passing |
+| Python compilation | ✅ Passing |
+| V2 security/regression tests | ✅ Passing |
+| Next.js production build | ✅ Passing |
+| Docker Compose validation | ✅ Passing |
+| Offline ZIP/XML verification architecture | ✅ Implemented |
+| Consent-bound verification flow | ✅ Implemented |
+| Multi-tenant API | ✅ Implemented |
+| Batch verification | ✅ Implemented |
+| Source deletion after processing | ✅ Default enabled |
+| Production custom QR trust | ⚠️ Disabled by default |
+| Live Aadhaar biometric authentication | ⚠️ Requires authorised external provider |
+| Production legal/entity onboarding | ⚠️ Deployment responsibility |
+
+---
+
+## Commercial maturity roadmap
+
+### Stage 1 — Identity engine
+
+Current platform focus:
+
+```text
+Credential Verification
+Consent
+Trust Levels
+Audit
+Multi-Tenancy
+API
+Operator Interface
+```
+
+### Stage 2 — Enterprise production
+
+Typical next controls:
+
+```text
+Secret Manager / KMS
+Managed PostgreSQL
+PITR Backups
+Managed Redis
+Object Lifecycle Policies
+Central Monitoring
+SIEM
+WAF
+Penetration Testing
+Disaster Recovery
+Security Certifications
+```
+
+### Stage 3 — Authorised identity authentication
+
+```text
+AUA / Sub-AUA Integration
+Face RD
+Fingerprint RD
+Iris RD
+Provider Failover
+Transaction Reconciliation
+```
+
+### Stage 4 — Broader identity trust platform
+
+Potential expansion:
+
+```text
+PAN
+Passport
+Driving Licence
+Voter ID
+DigiLocker
+CKYC
+KYB
+Document Fraud Analysis
+Face Comparison
+Consent Orchestration
+Identity Policy Engine
+```
+
+---
+
+## Quick start
+
+### 1. Clone
 
 ```bash
 git clone https://github.com/Tashima-Tarsh/aadhaar-verification-engine.git
 cd aadhaar-verification-engine
+```
+
+### 2. Create environment configuration
+
+```bash
 cp .env.example .env
 ```
 
-Open `.env` and fill in the required values (all others have working defaults for local dev):
+Configure production-quality values for:
 
 ```env
-DATABASE_URL=postgresql+asyncpg://admin:password@db:5432/aadhaar_platform
-REDIS_URL=redis://redis:6379/0
-STORAGE_ENDPOINT=http://minio:9000
-STORAGE_ACCESS_KEY=minioadmin
-STORAGE_SECRET_KEY=minioadmin
-STORAGE_BUCKET=aadhaar-platform
-UIDAI_PUBLIC_KEY_PATH=certs/uidai_auth.pem
-ENCRYPTION_KEY=<generate below>
-JWT_SECRET=<generate below>
+POSTGRES_PASSWORD=
+REDIS_PASSWORD=
+
+MINIO_ROOT_USER=
+MINIO_ROOT_PASSWORD=
+
+DATABASE_URL=
+REDIS_URL=
+
+STORAGE_ACCESS_KEY=
+STORAGE_SECRET_KEY=
+
+ENCRYPTION_KEY=
+JWT_SECRET=
+PLATFORM_ADMIN_KEY=
+
+CORS_ORIGINS=
+TRUSTED_HOSTS=
 ```
 
-Generate secrets:
+### 3. Start
+
 ```bash
-# ENCRYPTION_KEY (32-byte hex)
-python3 -c "import secrets; print(secrets.token_hex(32))"
-
-# JWT_SECRET
-python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+docker compose up -d --build
 ```
+
+The API container applies:
+
+```bash
+alembic upgrade head
+```
+
+before application startup.
 
 ---
 
-### Step 2 — Place the UIDAI Public Key
+## Recommended secure defaults
 
-```bash
-# Obtain the official UIDAI offline KYC public key PEM and place it at:
-cp /path/to/uidai_offline_publickey.pem certs/uidai_auth.pem
+Keep these defaults unless the corresponding trust path has been deliberately enabled and validated:
+
+```env
+DELETE_SOURCE_AFTER_PROCESSING=true
+ALLOW_LEGACY_CUSTOM_QR=false
+LIVENESS_ENABLED=false
+BIOMETRIC_PROVIDER=disabled
 ```
 
-> Without this file, QR signature validation (`qr_valid`) will return `null`. All other features — address extraction, risk scoring, photo extraction — continue to function.
+Production secrets should come from a secret-management system rather than source control.
 
 ---
 
-### Step 3 — Start the Full Stack
+## Verification example
+
+Submit an Offline e-KYC package:
 
 ```bash
-docker compose up -d
-
-# Monitor startup
-docker compose logs -f api worker
+curl -X POST http://localhost:8000/api/v1/verify \
+  -H "X-API-Key: <tenant-api-key>" \
+  -F "file=@offline-ekyc.zip" \
+  -F "reference_id=IDENTITY-2026-000001" \
+  -F "password=<share-code>" \
+  -F "consent_obtained=true" \
+  -F "consent_version=identity-verification-v1" \
+  -F "purpose=CUSTOMER_ONBOARDING"
 ```
 
-Services:
+Initial response:
 
-| Service | URL | Default Credentials |
-|---|---|---|
-| REST API | http://localhost:8000 | — |
-| Swagger UI | http://localhost:8000/api/docs | — |
-| Frontend Dashboard | http://localhost:3000 | — |
-| MinIO Console | http://localhost:9001 | minioadmin / minioadmin |
-| n8n Automation | http://localhost:5678 | admin / n8npassword |
-
----
-
-### Step 4 — Apply Database Migrations
-
-```bash
-docker compose exec api alembic upgrade head
-```
-
----
-
-### Step 5 — Create Your First Tenant
-
-```bash
-curl -s -X POST http://localhost:8000/api/v1/tenants \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "MyOrg",
-    "webhook_url": "https://your-crm.com/aadhaar/callback",
-    "webhook_secret": "your-hmac-secret"
-  }' | python3 -m json.tool
-```
-
-Response:
 ```json
 {
-  "id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-  "name": "MyOrg",
-  "api_key": "plain-text-key-shown-once-save-it-now",
-  "is_active": true
+  "request_id": "uuid",
+  "reference_id": "IDENTITY-2026-000001",
+  "status": "PENDING",
+  "verification_outcome": null
 }
 ```
 
-> The `api_key` is shown **once only**. Store it in your secret manager immediately.
+A successful credential result may produce:
 
----
-
-### Step 6 — Verify a Single Document
-
-```bash
-curl -s -X POST http://localhost:8000/api/v1/verify \
-  -H "X-API-Key: <your-api-key>" \
-  -F "file=@/path/to/aadhaar.jpg" \
-  -F "reference_id=TXN-2024-001" \
-  | python3 -m json.tool
+```json
+{
+  "status": "COMPLETED",
+  "verification_outcome": "CREDENTIAL_VERIFIED",
+  "credential_signature_valid": true,
+  "masked_aadhaar": "XXXX XXXX 1234"
+}
 ```
 
-Poll for the result:
-```bash
-curl -s http://localhost:8000/api/v1/verify/<request_id>/status \
-  -H "X-API-Key: <your-api-key>"
-```
+After a successful authorised authentication:
 
-Full result (once COMPLETED):
-```bash
-curl -s http://localhost:8000/api/v1/verify/<request_id>/result \
-  -H "X-API-Key: <your-api-key>"
+```json
+{
+  "verification_outcome": "IDENTITY_AUTHENTICATED",
+  "biometric_mode": "FACE",
+  "biometric_result": "SUCCESS"
+}
 ```
 
 ---
 
-### Step 7 — Bulk Processing
+## Repository structure
 
-Submit up to 500 documents in a single API call:
+```text
+src/
+├── api/
+│   └── v1/
+│       ├── dependencies/
+│       ├── routes/
+│       │   ├── auth.py
+│       │   ├── batch.py
+│       │   ├── biometric.py
+│       │   ├── health.py
+│       │   ├── reports.py
+│       │   └── verify.py
+│       └── schemas/
+├── config/
+├── core/
+├── db/
+├── engines/
+├── services/
+├── utils/
+└── workers/
 
-```bash
-curl -s -X POST http://localhost:8000/api/v1/batch \
-  -H "X-API-Key: <your-api-key>" \
-  -F "files=@aadhaar1.jpg" \
-  -F "files=@aadhaar2.pdf" \
-  -F "files=@aadhaar3.xml" \
-  | python3 -m json.tool
-```
-
-Monitor the job:
-```bash
-curl -s http://localhost:8000/api/v1/batch/<job_id>/status \
-  -H "X-API-Key: <your-api-key>"
-```
-
-Paginated results:
-```bash
-curl -s "http://localhost:8000/api/v1/batch/<job_id>/results?page=1&page_size=50" \
-  -H "X-API-Key: <your-api-key>"
-```
-
-Scale workers for higher throughput:
-```bash
-docker compose up -d --scale worker=4
-```
-
----
-
-### Step 8 — CRM Direct Upload (Presigned S3)
-
-For large files — bypass the API and upload directly to object storage:
-
-```bash
-# Step 1: Get a presigned upload URL
-curl -s "http://localhost:8000/api/v1/storage/upload-url?file_name=aadhaar.pdf" \
-  -H "X-API-Key: <your-api-key>"
-
-# Step 2: PUT the file directly to the returned URL (no auth needed)
-curl -s -X PUT "<upload_url>" \
-  -H "Content-Type: application/pdf" \
-  --data-binary @aadhaar.pdf
-
-# Step 3: Submit verification using the returned object_key
-curl -s -X POST http://localhost:8000/api/v1/verify \
-  -H "X-API-Key: <your-api-key>" \
-  -F "reference_id=TXN-001" \
-  -F "storage_key=<object_key_from_step_1>"
+frontend/
+alembic/
+docker/
+tests/
+docs/
 ```
 
 ---
 
-### Step 9 — Reports and Export
+## Documentation
 
-```bash
-# Summary statistics (last 30 days)
-curl -s "http://localhost:8000/api/v1/reports/summary?days=30" \
-  -H "X-API-Key: <your-api-key>"
+Additional technical documentation is available under `docs/`.
 
-# CSV export for compliance / reconciliation
-curl -OJ "http://localhost:8000/api/v1/reports/export/csv?days=30" \
-  -H "X-API-Key: <your-api-key>"
+Useful starting points include:
+
+- [System Explanation](docs/SYSTEM_EXPLANATION.md)
+- [Database Schema](docs/DATABASE_SCHEMA.md)
+- [CRM Integration Guide](docs/CRM_INTEGRATION_GUIDE.md)
+- [Project Structure](docs/PROJECT_STRUCTURE.md)
+- [Testing Strategy](docs/TESTING_STRATEGY.md)
+- [Audit Report](docs/AUDIT_REPORT.md)
+- [Technical / Interface Design](docs/tdd_idd.md)
+
+> Some historical documents may describe the pre-V2 architecture. The current `master` branch and this README should be treated as the primary reference for the V2 trust model.
+
+---
+
+## Product vision
+
+The long-term objective is larger than “verify Aadhaar.”
+
+It is to create an infrastructure layer that can answer:
+
+- what identity evidence was presented
+- whether that evidence was authentic
+- what level of trust was established
+- what consent supported the decision
+- what data should be retained
+- which system or authority produced the final trust signal
+
+The architecture can eventually support identities such as:
+
+```text
+Citizen
+Customer
+Guest
+Employee
+Vendor
+Contractor
+Visitor
+Subscriber
+Borrower
+Policyholder
+Platform User
 ```
 
----
-
-### Step 10 — Health Monitoring
-
-```bash
-# Liveness (used by load balancer)
-curl http://localhost:8000/health
-
-# Readiness (checks DB + Redis connectivity)
-curl http://localhost:8000/health/ready
-```
+without changing the core trust model.
 
 ---
 
-## Production Deployment Checklist
+## Core principle
 
-```
-Infrastructure
-□ UIDAI public key PEM placed at certs/uidai_auth.pem
-□ DATABASE_URL points to managed PostgreSQL (AWS RDS / GCP Cloud SQL)
-□ REDIS_URL points to managed Redis (AWS ElastiCache / Upstash)
-□ STORAGE_ENDPOINT points to AWS S3 or equivalent (not local MinIO)
-□ Worker replicas scaled to meet throughput SLA (docker compose --scale worker=N)
-
-Security
-□ ENCRYPTION_KEY is a securely generated 32-byte random hex string
-□ JWT_SECRET is at least 48 characters of cryptographic random entropy
-□ .env file is excluded from version control (.gitignore enforced)
-□ API keys stored in secret manager (AWS Secrets Manager / HashiCorp Vault)
-□ Webhook HMAC secrets set per tenant and rotated periodically
-
-Operations
-□ Alembic migrations applied: alembic upgrade head
-□ First tenant created and API key delivered securely to client
-□ Health endpoints monitored by load balancer or uptime service
-□ SENTRY_DSN configured for error tracking and alerting
-□ Log aggregation configured (CloudWatch / Datadog / ELK)
-□ n8n workflows imported and activation verified (if using automation)
-```
+> **Extraction is not verification. Verification is not authentication. Every increase in identity trust must be supported by stronger evidence.**
 
 ---
 
-## API Reference
+## Project status
 
-| Method | Endpoint | Auth | Description |
-|---|---|---|---|
-| POST | `/api/v1/tenants` | Open | Register a new tenant (returns API key once) |
-| POST | `/api/v1/auth/token` | Open | Obtain JWT access + refresh tokens |
-| POST | `/api/v1/auth/refresh` | Open | Rotate JWT tokens |
-| POST | `/api/v1/verify` | Key / JWT | Submit single document — async |
-| GET | `/api/v1/verify/{id}/status` | Key / JWT | Poll verification status |
-| GET | `/api/v1/verify/{id}/result` | Key / JWT | Retrieve full result (COMPLETED only) |
-| POST | `/api/v1/batch` | Key / JWT | Submit up to 500 documents |
-| GET | `/api/v1/batch/{id}/status` | Key / JWT | Batch job progress |
-| GET | `/api/v1/batch/{id}/results` | Key / JWT | Paginated batch results |
-| POST | `/api/v1/storage/upload-url` | Key / JWT | Presigned S3 upload URL |
-| GET | `/api/v1/storage/download-url` | Key / JWT | Presigned S3 download URL |
-| GET | `/api/v1/reports/summary` | Key / JWT | Aggregated verification stats |
-| GET | `/api/v1/reports/export/csv` | Key / JWT | CSV export for compliance |
-| GET | `/health` | Open | Service liveness probe |
-| GET | `/health/ready` | Open | DB + Redis readiness probe |
-| GET | `/api/docs` | Open | Interactive Swagger UI |
+**Version:** 2.0  
+**Category:** Identity Verification Infrastructure  
+**Primary Credential:** Aadhaar  
+**Deployment Model:** Self-hosted / private infrastructure  
+**Primary Trust Path:** Cryptographically signed Offline e-KYC  
+**Authentication Extension:** Authorised provider integration  
+**Source Retention:** Delete-after-processing available by default  
+**Architecture:** Multi-tenant / API-first / asynchronous  
+**Primary Branch:** `master`
 
 ---
 
-## Supported Document Formats
+# Aadhaar Identity Verification & Trust Gateway
 
-| Format | Specification |
-|---|---|
-| JPEG / PNG / TIFF | Aadhaar card photograph — any orientation, any quality level |
-| PDF | Password-protected eAadhaar PDF (password = DOB DDMMYYYY) |
-| XML | eAadhaar XML — plain or AES-256 ZIP-protected |
-| Secure QR V1 | Plain UTF-8 XML payload embedded in QR |
-| Secure QR V2 | Binary zlib-compressed payload with RSA-SHA256 UIDAI signature |
-
----
-
-## Documentation Index
-
-| Document | Contents |
-|---|---|
-| [docs/SYSTEM_EXPLANATION.md](docs/SYSTEM_EXPLANATION.md) | Deep-dive into how verification, QR parsing, and risk scoring work |
-| [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) | Full schema with field definitions and relationships |
-| [docs/CRM_INTEGRATION_GUIDE.md](docs/CRM_INTEGRATION_GUIDE.md) | Step-by-step CRM integration with webhook examples |
-| [docs/N8N_WORKFLOWS.md](docs/N8N_WORKFLOWS.md) | n8n automation workflow configuration |
-| [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) | Complete directory layout and module responsibilities |
-| [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md) | Testing approach, coverage targets, and test data |
-| [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | Security and compliance audit findings |
-| [docs/tdd_idd.md](docs/tdd_idd.md) | Technical and Interface Design Document |
-
----
-
-**CONFIDENTIAL — LICENSED ENTERPRISE USE ONLY**
-© 2026 Platform Engineering — FinTech Division
+**Identity infrastructure built around cryptographic evidence, consent, privacy and explicit trust levels.**
