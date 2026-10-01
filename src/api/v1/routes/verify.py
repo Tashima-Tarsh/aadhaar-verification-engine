@@ -41,16 +41,16 @@ async def verify_aadhaar(
     reference_id: str = Form(..., max_length=128),
     password: Optional[str] = Form(None),
     consent_obtained: bool = Form(...),
-    consent_version: str = Form("hotel-checkin-v1", max_length=32),
-    purpose: str = Form("HOTEL_CHECKIN", max_length=64),
+    consent_version: str = Form("identity-verification-v1", max_length=32),
+    purpose: str = Form("IDENTITY_VERIFICATION", max_length=64),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    """Submit an Aadhaar credential for consent-based hotel identity verification."""
+    """Submit an Aadhaar credential for consent-based identity verification."""
     if not consent_obtained:
         raise HTTPException(
             status_code=400,
-            detail="Explicit guest consent is required before Aadhaar offline verification",
+            detail="Explicit subject consent is required before Aadhaar offline verification",
         )
 
     repo = VerificationRepository(db)
