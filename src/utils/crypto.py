@@ -25,6 +25,19 @@ def decrypt_value(encrypted: str) -> str:
     return _get_fernet().decrypt(encrypted.encode()).decode()
 
 
+_STORAGE_MAGIC = b"IDVENC1:"
+
+
+def encrypt_bytes(value: bytes) -> bytes:
+    return _STORAGE_MAGIC + _get_fernet().encrypt(value)
+
+
+def decrypt_bytes(encrypted: bytes) -> bytes:
+    if not encrypted.startswith(_STORAGE_MAGIC):
+        raise ValueError("Stored object is not application-encrypted")
+    return _get_fernet().decrypt(encrypted[len(_STORAGE_MAGIC):])
+
+
 class AuthHandler:
     @staticmethod
     def create_access_token(data: dict) -> str:
