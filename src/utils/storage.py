@@ -16,11 +16,15 @@ logger = logging.getLogger(__name__)
 class StorageManager:
     def __init__(self):
         self.bucket = settings.STORAGE_BUCKET
+        self.backend = settings.STORAGE_BACKEND.lower()
+        self.local_root = Path(settings.STORAGE_LOCAL_PATH)
         self._client = None
         self._last_probe_at = 0.0
         self._last_probe_ok = False
 
     def _get_client(self):
+        if self.backend != "s3":
+            raise RuntimeError("S3 client requested while local storage backend is active")
         if self._client is None:
             self._client = boto3.client(
                 "s3",
@@ -32,9 +36,22 @@ class StorageManager:
             )
         return self._client
 
+    def _local_path(self, object_name: str) -> Path:
+        root = self.local_root.resolve()
+        target = (root / object_name).resolve()
+        if root != target and root not in target.parents:
+            raise ValueError("Unsafe storage path")
+        return target
+
     def upload(self, data: bytes, object_name: str) -> bool:
         try:
             encrypted = encrypt_bytes(data)
+            if self.backend == "local":
+                target = self._local_path(object_name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(encrypted)
+                return True
+
             self._get_client().put_object(
                 Bucket=self.bucket,
                 Key=object_name,
@@ -49,8 +66,11 @@ class StorageManager:
 
     def download(self, object_name: str) -> Optional[bytes]:
         try:
-            response = self._get_client().get_object(Bucket=self.bucket, Key=object_name)
-            encrypted = response["Body"].read()
+            if self.backend == "local":
+                encrypted = self._local_path(object_name).read_bytes()
+            else:
+                response = self._get_client().get_object(Bucket=self.bucket, Key=object_name)
+                encrypted = response["Body"].read()
             return decrypt_bytes(encrypted)
         except Exception:
             logger.exception("encrypted download failed")
@@ -58,6 +78,16 @@ class StorageManager:
 
     def delete(self, object_name: str) -> bool:
         try:
+            if self.backend == "local":
+                target = self._local_path(object_name)
+                target.unlink(missing_ok=True)
+                parent = target.parent
+                root = self.local_root.resolve()
+                while parent != root and parent.exists() and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
+                return True
+
             self._get_client().delete_object(Bucket=self.bucket, Key=object_name)
             return True
         except Exception:
