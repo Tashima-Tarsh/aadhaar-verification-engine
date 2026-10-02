@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-alembic upgrade head
+python scripts/init_demo_db.py
+python scripts/create_demo_tenant.py
 
 celery -A src.workers.tasks worker   --loglevel=info   -Q aadhaar_verification   --concurrency=1 &
 CELERY_PID=$!
