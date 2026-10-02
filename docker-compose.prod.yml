@@ -175,6 +175,8 @@ services:
     build:
       context: ./frontend
       dockerfile: ../docker/frontend.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://api:8000
     environment:
       NEXT_PUBLIC_API_URL: http://api:8000
     depends_on:
