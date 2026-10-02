@@ -15,19 +15,19 @@ class Settings(BaseSettings):
     STORAGE_BACKEND: str = "s3"
     STORAGE_LOCAL_PATH: str = "/tmp/aadhaar-storage"
     STORAGE_ENDPOINT: str = "http://localhost:9000"
-    STORAGE_ACCESS_KEY: str
-    STORAGE_SECRET_KEY: str
+    STORAGE_ACCESS_KEY: str = "demo-storage-access-not-used"
+    STORAGE_SECRET_KEY: str = "demo-storage-secret-not-used"
     STORAGE_BUCKET: str = "aadhaar-platform"
 
     UIDAI_PUBLIC_KEY_PATH: str = "certs/uidai_offline_publickey_2026.cer"
     UIDAI_OFFLINE_XML_CERT_PATH: str = "certs/uidai_offline_publickey_2026.cer"
 
-    ENCRYPTION_KEY: str
-    JWT_SECRET: str
+    ENCRYPTION_KEY: str = "demo-only-encryption-key-2026-not-production"
+    JWT_SECRET: str = "demo-only-jwt-secret-2026-not-production"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 1
-    PLATFORM_ADMIN_KEY: str
+    PLATFORM_ADMIN_KEY: str = "demo-only-platform-admin-key-2026-not-production"
 
     API_PREFIX: str = "/api/v1"
     APP_VERSION: str = "3.0.0"
@@ -74,7 +74,7 @@ class Settings(BaseSettings):
 
         for name in ("JWT_SECRET", "ENCRYPTION_KEY", "PLATFORM_ADMIN_KEY"):
             value = getattr(self, name, "")
-            if len(value) < 32 or "change_me" in value.lower():
+            if len(value) < 32 or "change_me" in value.lower() or "demo-only" in value.lower():
                 raise ValueError(f"{name} must be a strong production secret (minimum 32 characters)")
 
         if "*" in self.CORS_ORIGINS or "*" in self.TRUSTED_HOSTS:
