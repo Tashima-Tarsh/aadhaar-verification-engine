@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     REDIS_URL: str
     CELERY_CONCURRENCY: int = 4
 
+    STORAGE_BACKEND: str = "s3"
+    STORAGE_LOCAL_PATH: str = "/tmp/aadhaar-storage"
     STORAGE_ENDPOINT: str = "http://localhost:9000"
     STORAGE_ACCESS_KEY: str
     STORAGE_SECRET_KEY: str
