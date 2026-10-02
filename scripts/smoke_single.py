@@ -5,7 +5,7 @@ No production certificate is replaced. Test identity fixtures are generated only
 an automatically removed temporary directory. No mock queue, storage, or results.
 """
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import io
 import json
@@ -190,7 +190,7 @@ def main():
                     break
                 time.sleep(0.1)
             assert not list((folder / 'objects').glob('*.enc')), 'Source files were retained'
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 raw_name = db.execute('select full_name from verification_results where full_name is not null').fetchone()[0]
                 assert 'ISOLATED TEST PERSON' not in raw_name and raw_name.startswith('gAAAA')
                 assert db.execute("select count(*) from local_jobs where state!='DONE'").fetchone()[0] == 0
@@ -201,7 +201,7 @@ def main():
         recovery_key = recovery_id.hex + '.enc'
         fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(env['ENCRYPTION_KEY'].encode()).digest()))
         (folder / 'objects' / recovery_key).write_bytes(b'IDVENC1:' + fernet.encrypt(xml))
-        with sqlite3.connect(database) as db:
+        with closing(sqlite3.connect(database)) as db, db:
             tenant_id = db.execute('select id from tenants where name=?', (credentials['name'],)).fetchone()[0]
             db.execute("""insert into verification_requests
                 (id, tenant_id, reference_id, source_type, status, purpose, consent_obtained,
