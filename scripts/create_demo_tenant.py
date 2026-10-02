@@ -10,8 +10,8 @@ from src.db.models import Tenant
 
 
 async def main():
-    name = os.environ["DEMO_TENANT_NAME"]
-    api_key = os.environ["DEMO_TENANT_API_KEY"]
+    name = os.environ.get("DEMO_TENANT_NAME", "Compatibility-Test")
+    api_key = os.environ.get("DEMO_TENANT_API_KEY", "compatibility-demo-key-2026")
 
     async with async_session_factory() as session:
         result = await session.execute(select(Tenant).where(Tenant.name == name))
