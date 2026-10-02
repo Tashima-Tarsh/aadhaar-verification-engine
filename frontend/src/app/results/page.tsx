@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import api from '@/lib/api'
 
 interface Result {
@@ -11,7 +11,8 @@ interface Result {
   dob?: string
   gender?: string
   masked_aadhaar?: string
-  qr_valid?: boolean
+  verification_outcome?: string
+  credential_signature_valid?: boolean
   risk_score?: string
   image_quality_score?: number
   processing_time_ms?: number
@@ -32,19 +33,26 @@ export default function ResultsPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const lookup = async () => {
-    if (!requestId.trim()) return
+  const lookup = async (id = requestId) => {
+    if (!id.trim()) return
     setLoading(true)
     setError(null)
+    setResult(null)
     try {
-      const res = await api.get(`/verify/${requestId.trim()}/result`)
+      const res = await api.get(`/verify/${encodeURIComponent(id.trim())}/result`)
       setResult(res.data)
     } catch (e: any) {
-      setError(e?.response?.data?.detail || 'Not found')
+      const detail = e?.response?.data?.detail
+      setError(typeof detail === 'string' ? detail : 'Enter a valid Request ID.')
     } finally {
       setLoading(false)
     }
   }
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get('request_id')
+    if (id) { setRequestId(id); void lookup(id) }
+  }, [])
 
   const riskBadge = (r?: string) => {
     const map: Record<string, string> = {
@@ -69,7 +77,7 @@ export default function ResultsPage() {
           className="flex-1 border rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
         <button
-          onClick={lookup}
+          onClick={() => lookup()}
           disabled={loading}
           className="px-6 py-3 bg-blue-600 text-white rounded-xl font-semibold disabled:opacity-50 hover:bg-blue-700"
         >
@@ -85,7 +93,7 @@ export default function ResultsPage() {
             <h2 className="font-semibold text-lg">Verification Details</h2>
             <span className={`px-3 py-1 rounded-full text-sm font-medium ${
               result.status === 'COMPLETED' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'
-            }`}>{result.status}</span>
+            }`}>{result.verification_outcome || result.status}</span>
           </div>
 
           <div className="grid grid-cols-2 gap-4 text-sm">
@@ -96,12 +104,12 @@ export default function ResultsPage() {
           </div>
 
           <div className="flex gap-3 flex-wrap">
-            {result.qr_valid !== undefined && (
-              <span className={`px-3 py-1 rounded-full text-xs font-medium ${result.qr_valid ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                QR {result.qr_valid ? 'Valid' : 'Invalid'}
+            {typeof result.credential_signature_valid === 'boolean' && (
+              <span className={`px-3 py-1 rounded-full text-xs font-medium ${result.credential_signature_valid ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                Document signature: {result.credential_signature_valid ? 'Valid' : 'Invalid'}
               </span>
             )}
-            {result.risk_score && (
+            {result.risk_score && result.risk_score !== 'NOT_APPLICABLE' && (
               <span className={`px-3 py-1 rounded-full text-xs font-medium ${riskBadge(result.risk_score)}`}>
                 Risk: {result.risk_score}
               </span>

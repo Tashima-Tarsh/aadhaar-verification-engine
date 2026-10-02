@@ -4,8 +4,6 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import boto3
-from botocore.config import Config
 
 from src.config.settings import settings
 from src.utils.crypto import decrypt_bytes, encrypt_bytes
@@ -22,12 +20,16 @@ class StorageManager:
 
     def _get_client(self):
         if self._client is None:
+            import boto3
+            from botocore.config import Config
+
             self._client = boto3.client(
                 "s3",
                 endpoint_url=settings.STORAGE_ENDPOINT,
                 aws_access_key_id=settings.STORAGE_ACCESS_KEY,
                 aws_secret_access_key=settings.STORAGE_SECRET_KEY,
-                config=Config(signature_version="s3v4"),
+                config=Config(signature_version="s3v4", connect_timeout=3, read_timeout=5,
+                              retries={"max_attempts": 2, "mode": "standard"}),
                 region_name="us-east-1",
             )
         return self._client
@@ -100,4 +102,8 @@ class StorageManager:
         return key
 
 
-storage = StorageManager()
+if settings.RUNTIME_MODE == "single":
+    from src.utils.local_storage import LocalStorageManager
+    storage = LocalStorageManager()
+else:
+    storage = StorageManager()

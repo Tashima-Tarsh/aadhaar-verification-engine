@@ -2,7 +2,6 @@ import logging
 import time
 import uuid
 
-import redis.asyncio as redis_async
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -20,7 +19,15 @@ docs_url = "/api/docs" if settings.DOCS_ENABLED else None
 redoc_url = "/api/redoc" if settings.DOCS_ENABLED else None
 openapi_url = "/api/openapi.json" if settings.DOCS_ENABLED else None
 
+lifespan = None
+if settings.RUNTIME_MODE == "single":
+    from src.services.local_runtime import local_lifespan
+    lifespan = local_lifespan
+
+_local_rate_counts = {}
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Aadhaar Identity Verification & Trust Gateway",
     version=settings.APP_VERSION,
     description=(
@@ -74,25 +81,30 @@ async def request_context_rate_limit_and_metrics(request: Request, call_next):
         minute = int(time.time() // 60)
         key = f"rate:{client_ip}:{minute}"
         try:
-            r = redis_async.from_url(settings.REDIS_URL, decode_responses=True)
-            count = await r.incr(key)
-            if count == 1:
-                await r.expire(key, 90)
-            await r.aclose()
+            if settings.RUNTIME_MODE == "single":
+                for old_key in list(_local_rate_counts):
+                    if not old_key.endswith(f":{minute}"):
+                        del _local_rate_counts[old_key]
+                count = _local_rate_counts[key] = _local_rate_counts.get(key, 0) + 1
+            else:
+                import redis.asyncio as redis_async
+                async with redis_async.from_url(settings.REDIS_URL, decode_responses=True,
+                                                 socket_connect_timeout=2, socket_timeout=2) as r:
+                    pipe = r.pipeline()
+                    pipe.incr(key)
+                    pipe.expire(key, 90)
+                    count, _ = await pipe.execute()
             if count > settings.RATE_LIMIT_PER_MINUTE:
-                response = JSONResponse(
-                    status_code=429,
-                    content={"detail": "Rate limit exceeded"},
-                )
-                response.headers["X-Request-ID"] = request_id
-                return response
+                return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"},
+                                    headers={"X-Request-ID": request_id, "Retry-After": "60"})
         except Exception:
             logger.warning("Rate-limit backend unavailable")
+            return JSONResponse(status_code=503, content={"detail": "Request protection unavailable"})
 
     response = await call_next(request)
 
     route = request.scope.get("route")
-    route_name = getattr(route, "path", request.url.path)
+    route_name = getattr(route, "path", "unmatched")
     elapsed = time.perf_counter() - started
     REQUESTS.labels(request.method, route_name, str(response.status_code)).inc()
     LATENCY.labels(request.method, route_name).observe(elapsed)
@@ -120,3 +132,8 @@ app.include_router(verify.router, prefix=prefix, tags=["Verification"])
 app.include_router(biometric.router, prefix=prefix, tags=["Biometric"])
 app.include_router(batch.router, prefix=prefix, tags=["Bulk"])
 app.include_router(reports.router, prefix=prefix, tags=["Reports"])
+
+
+if settings.RUNTIME_MODE == "single":
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=settings.LOCAL_UI_DIR, html=True), name="local-ui")

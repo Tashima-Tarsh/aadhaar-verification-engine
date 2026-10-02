@@ -16,7 +16,7 @@ from src.db.repositories.verification_repo import VerificationRepository
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
 from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
-from src.workers.tasks import process_verification_task
+from src.services.dispatch import dispatch, persist_local_job
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -77,6 +77,8 @@ async def verify_aadhaar(
         raise HTTPException(status_code=400, detail="Empty upload")
 
     source_type = _detect_source_type(file.content_type or "", file.filename or "")
+    if source_type in {"IMAGE", "PDF"} and not settings.ALLOW_LEGACY_CUSTOM_QR:
+        raise HTTPException(status_code=422, detail="QR/PDF verification is not configured. Upload signed Offline e-KYC ZIP/XML.")
     try:
         validate_source_signature(file_bytes, source_type)
     except ValueError as exc:
@@ -93,6 +95,7 @@ async def verify_aadhaar(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Secure document storage unavailable") from exc
 
+    password_encrypted = encrypt_value(password) if password else None
     request = None
     try:
         request = await repo.create_request(
@@ -120,9 +123,21 @@ async def verify_aadhaar(
                 },
             }
         )
+        payload = {
+                "request_id": str(request.id),
+                "tenant_id": str(tenant.id),
+                "reference_id": reference_id,
+                "storage_key": storage_key,
+                "source_type": source_type,
+                "password_encrypted": password_encrypted,
+                "webhook_url": tenant.webhook_url,
+                "webhook_secret": tenant.webhook_secret,
+            }
+        await persist_local_job(db, payload)
         await db.commit()
     except IntegrityError:
         await db.rollback()
+        storage.delete(storage_key)
         existing = await repo.get_request_by_reference(reference_id, tenant.id)
         if existing:
             return {
@@ -133,25 +148,16 @@ async def verify_aadhaar(
                 "processing_time_ms": 0,
             }
         raise
-
-    password_encrypted = encrypt_value(password) if password else None
+    except Exception:
+        await db.rollback()
+        storage.delete(storage_key)
+        raise
 
     try:
-        process_verification_task.apply_async(
-            kwargs={
-                "request_id": str(request.id),
-                "tenant_id": str(tenant.id),
-                "reference_id": reference_id,
-                "storage_key": storage_key,
-                "source_type": source_type,
-                "password_encrypted": password_encrypted,
-                "webhook_url": tenant.webhook_url,
-                "webhook_secret": tenant.webhook_secret,
-            },
-            queue="aadhaar_verification",
-        )
+        dispatch(payload)
     except Exception as exc:
-        logger.exception("Celery dispatch failed for %s", request.id)
+        storage.delete(storage_key)
+        logger.exception("Queue dispatch failed for %s", request.id)
         await repo.mark_finished(request.id, "FAILED", "QUEUE_ERROR")
         await repo.create_audit_log(
             {

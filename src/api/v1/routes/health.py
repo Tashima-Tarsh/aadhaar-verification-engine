@@ -1,7 +1,6 @@
 import time
 
-import redis.asyncio as redis_async
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -18,7 +17,7 @@ async def health_live():
 
 
 @router.get("/health/ready")
-async def health_ready():
+async def health_ready(request: Request):
     checks = {}
 
     try:
@@ -28,13 +27,18 @@ async def health_ready():
     except Exception:
         checks["database"] = "error"
 
-    try:
-        r = redis_async.from_url(settings.REDIS_URL)
-        await r.ping()
-        await r.aclose()
-        checks["redis"] = "ok"
-    except Exception:
-        checks["redis"] = "error"
+    if settings.RUNTIME_MODE == "single":
+        worker = getattr(request.app.state, 'local_worker', None)
+        checks['worker'] = 'ok' if worker and not worker.done() else 'error'
+    else:
+        import redis.asyncio as redis_async
+        try:
+            async with redis_async.from_url(settings.REDIS_URL, socket_connect_timeout=2,
+                                             socket_timeout=2) as r:
+                await r.ping()
+            checks["redis"] = "ok"
+        except Exception:
+            checks["redis"] = "error"
 
     try:
         checks["storage"] = "ok" if storage.readiness_probe() else "error"

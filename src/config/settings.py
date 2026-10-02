@@ -1,5 +1,6 @@
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -7,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
+    RUNTIME_MODE: Literal["distributed", "single"] = "distributed"
+    LOCAL_DATA_DIR: str = ".local-data"
+    LOCAL_UI_DIR: str = "frontend/out"
 
     DATABASE_URL: str
     REDIS_URL: str
@@ -63,11 +67,20 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:3000"
     TRUSTED_HOSTS: str = "localhost,127.0.0.1"
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=os.environ.get("AADHAAR_ENV_FILE", ".env"), extra="ignore")
 
     @model_validator(mode="after")
     def validate_production_configuration(self):
-        if self.ENVIRONMENT.lower() != "production":
+        if self.RUNTIME_MODE == "single":
+            if not self.DATABASE_URL.startswith("sqlite+aiosqlite:///"):
+                raise ValueError("Single-user mode requires a persistent SQLite database")
+            if self.DATABASE_URL.endswith(":memory:"):
+                raise ValueError("Single-user mode requires persistent storage")
+            if self.ENVIRONMENT != "local":
+                raise ValueError("Single-user mode is restricted to ENVIRONMENT=local")
+            if self.ALLOW_LEGACY_CUSTOM_QR or self.LIVENESS_ENABLED:
+                raise ValueError("Single-user mode supports signed Offline e-KYC ZIP/XML")
+        if self.ENVIRONMENT.lower() not in {"production", "local"}:
             return self
 
         for name in ("JWT_SECRET", "ENCRYPTION_KEY", "PLATFORM_ADMIN_KEY"):

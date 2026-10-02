@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 import lxml.etree as etree
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
@@ -22,6 +23,10 @@ from src.config.settings import settings
 
 logger = logging.getLogger(__name__)
 DSIG_NS = "http://www.w3.org/2000/09/xmldsig#"
+
+
+class CredentialSignatureError(ValueError):
+    """The credential is not authenticated by the configured trust key."""
 
 
 class DocumentProcessor:
@@ -53,14 +58,16 @@ class DocumentProcessor:
                 return key
 
     def _verify_offline_xml_signature(self, root) -> bool:
-        sig = root.find(f".//{{{DSIG_NS}}}Signature")
-        if sig is None:
-            raise ValueError("Offline e-KYC XML has no digital signature")
+        signatures = root.findall(f".//{{{DSIG_NS}}}Signature")
+        if len(signatures) != 1 or signatures[0].getparent() is not root:
+            raise CredentialSignatureError("Offline e-KYC XML requires one root-level signature")
+        sig = signatures[0]
 
         signed_info = sig.find(f"{{{DSIG_NS}}}SignedInfo")
         sig_value = sig.findtext(f"{{{DSIG_NS}}}SignatureValue")
         reference = signed_info.find(f"{{{DSIG_NS}}}Reference") if signed_info is not None else None
-        if signed_info is None or not sig_value or reference is None:
+        if (signed_info is None or not sig_value or reference is None
+                or len(signed_info.findall(f"{{{DSIG_NS}}}Reference")) != 1):
             raise ValueError("Malformed XML digital signature")
 
         # UIDAI offline XML signs the containing document (empty URI).
@@ -85,7 +92,7 @@ class DocumentProcessor:
         digest = hashlib.sha256(canonical_document).digest()
         expected_digest = base64.b64decode("".join((digest_value or "").split()))
         if not __import__("hmac").compare_digest(digest, expected_digest):
-            raise ValueError("Offline e-KYC XML digest mismatch")
+            raise CredentialSignatureError("Offline e-KYC XML digest mismatch")
 
         canon_method = signed_info.find(f"{{{DSIG_NS}}}CanonicalizationMethod")
         canon_alg = canon_method.get("Algorithm", "") if canon_method is not None else ""
@@ -119,7 +126,10 @@ class DocumentProcessor:
         cert_or_key = self._load_offline_certificate()
         public_key = cert_or_key.public_key() if hasattr(cert_or_key, "public_key") else cert_or_key
         signature = base64.b64decode("".join(sig_value.split()))
-        public_key.verify(signature, canonical_signed_info, padding.PKCS1v15(), hash_alg)
+        try:
+            public_key.verify(signature, canonical_signed_info, padding.PKCS1v15(), hash_alg)
+        except InvalidSignature as exc:
+            raise CredentialSignatureError("Offline e-KYC signature does not match the trusted key") from exc
         return True
 
     def process_xml(self, xml_bytes: bytes, verify_signature: bool = True) -> Dict[str, Any]:
@@ -130,6 +140,9 @@ class DocumentProcessor:
             root = etree.fromstring(xml_bytes, self._secure_parser())
         except (etree.XMLSyntaxError, ValueError) as exc:
             raise ValueError(f"Invalid offline XML: {exc}") from exc
+
+        if root.getroottree().docinfo.doctype:
+            raise ValueError("DOCTYPE declarations are not permitted")
 
         root_name = etree.QName(root.tag).localname
         if root_name != "OfflinePaperlessKyc":
@@ -231,6 +244,8 @@ class DocumentProcessor:
                     self._validate_zip_member(info, len(zip_bytes))
                     xml_bytes = zf.read(info)
                     return self.process_xml(xml_bytes, verify_signature=True)
+            except CredentialSignatureError:
+                raise
             except (RuntimeError, zipfile.BadZipFile, ValueError) as exc:
                 last_error = exc
                 continue

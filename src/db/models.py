@@ -16,6 +16,15 @@ if _db_url.startswith("postgresql"):
 else:
     JSONB = JSON
 
+from src.config.settings import settings
+if settings.RUNTIME_MODE == "single":
+    from src.utils.private_fields import PrivateText, PrivateJSON
+    ResultText = PrivateText
+    ResultJSON = PrivateJSON
+else:
+    ResultText = String
+    ResultJSON = JSONB
+
 Base = declarative_base()
 
 
@@ -97,11 +106,11 @@ class VerificationResult(Base):
     request_id = Column(
         UUID(as_uuid=True), ForeignKey("verification_requests.id"), unique=True, nullable=False
     )
-    full_name = Column(String(200), nullable=True)
-    masked_uid = Column(String(20), nullable=True)
-    dob = Column(String(20), nullable=True)
-    gender = Column(String(10), nullable=True)
-    address_json = Column(JSONB, nullable=True)
+    full_name = Column(ResultText(200), nullable=True)
+    masked_uid = Column(ResultText(20), nullable=True)
+    dob = Column(ResultText(20), nullable=True)
+    gender = Column(ResultText(10), nullable=True)
+    address_json = Column(ResultJSON, nullable=True)
     photo_storage_key = Column(String(500), nullable=True)
 
     credential_signature_valid = Column(Boolean, nullable=True)
@@ -130,3 +139,19 @@ class AuditLog(Base):
     timestamp = Column(DateTime, default=datetime.datetime.utcnow, nullable=False, index=True)
 
     request = relationship("VerificationRequest", back_populates="audit_logs")
+
+
+class LocalJob(Base):
+    """Durable single-user work queue, committed with its verification request."""
+    __tablename__ = "local_jobs"
+    request_id = Column(UUID(as_uuid=True), ForeignKey("verification_requests.id"), primary_key=True)
+    payload_json = Column(JSON, nullable=False)
+    state = Column(String(16), default="QUEUED", nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    available_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class UsedRefreshToken(Base):
+    __tablename__ = "used_refresh_tokens"
+    jti = Column(String(128), primary_key=True)
+    expires_at = Column(DateTime, nullable=False, index=True)

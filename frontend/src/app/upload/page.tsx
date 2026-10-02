@@ -33,6 +33,7 @@ export default function UploadPage() {
   const onDrop = useCallback((files: File[]) => {
     if (files[0]) {
       setFile(files[0])
+      setShareCode('')
       setResult(null)
       setError(null)
     }
@@ -44,10 +45,10 @@ export default function UploadPage() {
       'application/zip': ['.zip'],
       'text/xml': ['.xml'],
       'application/xml': ['.xml'],
-      'application/pdf': ['.pdf'],
-      'image/*': ['.jpg', '.jpeg', '.png', '.webp'],
     },
     maxFiles: 1,
+    maxSize: 20 * 1024 * 1024,
+    onDropRejected: () => setError('Choose one Offline e-KYC ZIP/XML file up to 20 MB.'),
   })
 
   const pollStatus = async (requestId: string) => {
@@ -97,8 +98,8 @@ export default function UploadPage() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900">Aadhaar Identity Verification</h1>
         <p className="text-sm text-gray-500 mt-2">
-          For backend verification, use Aadhaar Paperless Offline e-KYC ZIP/XML.
-          Secure QR scanning must use the current UIDAI-approved scanner/integration path.
+          Upload your signed Aadhaar Paperless Offline e-KYC ZIP or XML.
+          This checks the digital signature and shows the verified document details.
         </p>
       </div>
 
@@ -186,7 +187,7 @@ export default function UploadPage() {
           {result.dob && <p><span className="text-gray-500">DOB:</span> {result.dob}</p>}
           {result.gender && <p><span className="text-gray-500">Gender:</span> {result.gender}</p>}
           {result.masked_aadhaar && <p><span className="text-gray-500">Aadhaar:</span> {result.masked_aadhaar}</p>}
-          {result.credential_signature_valid !== undefined && (
+          {typeof result.credential_signature_valid === 'boolean' && (
             <p>
               <span className="text-gray-500">UIDAI signature:</span>{' '}
               {result.credential_signature_valid ? '✓ Valid' : '✗ Invalid'}

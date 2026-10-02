@@ -24,11 +24,11 @@ export default function Dashboard() {
 
   return (
     <div className="max-w-5xl mx-auto p-6 space-y-6">
-      <div className="flex items-end justify-between">
+      <div className="flex flex-wrap gap-4 items-end justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-gray-900">Aadhaar Identity Verification & Trust Gateway</h1>
+          <h1 className="text-3xl font-bold text-gray-900">Aadhaar Offline Verification</h1>
           <p className="text-gray-500 mt-2">
-            Consent-based Aadhaar offline credential verification with optional authorised biometric authentication.
+            Verify signed Offline e-KYC documents and review your verification history.
           </p>
         </div>
         <Link href="/upload" className="px-5 py-3 bg-blue-600 text-white rounded-xl font-semibold">
@@ -70,7 +70,7 @@ export default function Dashboard() {
         </Link>
         <Link href="/results" className="bg-white border rounded-xl p-5 hover:border-blue-400">
           <h2 className="font-semibold">Lookup result</h2>
-          <p className="text-sm text-gray-500 mt-2">Review credential authenticity and biometric outcome.</p>
+          <p className="text-sm text-gray-500 mt-2">Review the signature decision and document details.</p>
         </Link>
         <Link href="/reports" className="bg-white border rounded-xl p-5 hover:border-blue-400">
           <h2 className="font-semibold">Audit reports</h2>

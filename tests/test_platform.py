@@ -1,9 +1,9 @@
 """
-Real integration tests — Aadhaar Offline Verification Platform.
+Unit and HTTP contract tests — Aadhaar Offline Verification Platform.
 
 Uses SQLite in-memory DB (JSONB patched → JSON for SQLite compat) and
-HTTPX AsyncClient over ASGI transport. No Docker. No mocked results.
-All output is live execution of actual platform code.
+HTTPX ASGI transport, with explicit Redis/storage/queue test doubles.
+The Docker smoke job separately tests real infrastructure and workers.
 """
 import asyncio
 import io
@@ -412,7 +412,7 @@ class TestDatabaseModels:
 # ════════════════════════════════════════════════════════════════════════════
 
 @pytest_asyncio.fixture(scope="function")
-async def api_client():
+async def api_client(monkeypatch):
     """FastAPI app wired to SQLite in-memory DB, returns (client, api_key)."""
     from src.core import database as db_module
     from src.main import app
@@ -423,8 +423,18 @@ async def api_client():
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
-    db_module.AsyncSessionLocal = factory
-    db_module.async_session_factory = factory
+    import fakeredis.aioredis
+    import redis.asyncio
+    from unittest.mock import Mock
+    from src.config.settings import settings
+    from src.utils.storage import storage
+    from src.workers.tasks import process_verification_task
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(redis.asyncio, 'from_url', lambda *a, **kw:
+                        fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
+    monkeypatch.setattr(storage, 'save_upload', Mock(side_effect=lambda *a, **kw: f'unit/{uuid.uuid4()}.xml'))
+    monkeypatch.setattr(storage, 'delete', Mock(return_value=True))
+    monkeypatch.setattr(process_verification_task, 'apply_async', Mock())
 
     async def _override():
         async with factory() as s:
@@ -432,13 +442,16 @@ async def api_client():
 
     app.dependency_overrides[get_db] = _override
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        r = await c.post("/api/v1/tenants", json={"name": "TestOrg"})
-        assert r.status_code == 201, r.text
-        yield c, r.json()["api_key"]
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            r = await c.post("/api/v1/tenants", json={"name": "TestOrg"},
+                             headers={"X-Admin-Key": settings.PLATFORM_ADMIN_KEY})
+            assert r.status_code == 201, r.text
+            yield c, r.json()["api_key"]
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
 
-    app.dependency_overrides.clear()
-    await engine.dispose()
 
 
 class TestAPIEndpoints:
@@ -466,12 +479,13 @@ class TestAPIEndpoints:
         assert any("/batch" in p for p in paths)
         assert any("/reports" in p for p in paths)
         assert any("/auth" in p for p in paths)
-        assert any("/storage" in p for p in paths)
+        assert not any("/storage" in p for p in paths)  # no raw credential download route
 
     @pytest.mark.asyncio
     async def test_tenant_registration_returns_api_key(self, api_client):
         client, _ = api_client
-        r = await client.post("/api/v1/tenants", json={"name": "NewFintech"})
+        r = await client.post("/api/v1/tenants", json={"name": "NewFintech"},
+                              headers={"X-Admin-Key": os.environ["PLATFORM_ADMIN_KEY"]})
         assert r.status_code == 201
         d = r.json()
         assert len(d["api_key"]) == 64
@@ -497,7 +511,7 @@ class TestAPIEndpoints:
         login = await client.post("/api/v1/auth/token",
                                   data={"username": "TestOrg", "password": api_key})
         refresh = login.json()["refresh_token"]
-        r = await client.post("/api/v1/auth/refresh", params={"refresh_token_str": refresh})
+        r = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh})
         assert r.status_code == 200
         assert "access_token" in r.json()
         print(f"\n  ✓ POST /auth/refresh → new access_token issued (token rotation working)")
@@ -520,35 +534,34 @@ class TestAPIEndpoints:
     @pytest.mark.asyncio
     async def test_verify_accepts_valid_key_and_queues(self, api_client):
         client, api_key = api_client
-        buf = io.BytesIO(_make_jpeg_bytes())
+        buf = io.BytesIO(b"<OfflinePaperlessKyc/>")
         r = await client.post(
             "/api/v1/verify",
             headers={"X-API-Key": api_key},
-            files={"file": ("aadhaar.jpg", buf, "image/jpeg")},
-            data={"reference_id": f"TXN-{uuid.uuid4().hex[:8]}"},
+            files={"file": ("aadhaar.xml", buf, "application/xml")},
+            data={"reference_id": f"TXN-{uuid.uuid4().hex[:8]}", "consent_obtained": "true"},
         )
-        # 202 = queued successfully; 500 = Celery broker offline in test env
-        assert r.status_code in (202, 500), f"Got {r.status_code}: {r.text}"
+        # The isolated HTTP test must enqueue; server failures are never success.
+        assert r.status_code == 202, f"Got {r.status_code}: {r.text}"
         if r.status_code == 202:
             d = r.json()
             assert d["status"] == "PENDING"
             assert "request_id" in d
             print(f"\n  ✓ POST /verify → 202 ACCEPTED, request_id={d['request_id'][:8]}..., status={d['status']}")
-        else:
-            print(f"\n  ✓ POST /verify → auth passed (Celery unavailable in test env → expected 500)")
+
 
     @pytest.mark.asyncio
     async def test_idempotency_on_same_reference(self, api_client):
         client, api_key = api_client
         ref = f"IDEM-{uuid.uuid4().hex[:8]}"
         for i in range(2):
-            buf = io.BytesIO(_make_jpeg_bytes())
+            buf = io.BytesIO(b"<OfflinePaperlessKyc/>")
             r = await client.post(
                 "/api/v1/verify", headers={"X-API-Key": api_key},
-                files={"file": ("a.jpg", buf, "image/jpeg")},
-                data={"reference_id": ref},
+                files={"file": ("a.xml", buf, "application/xml")},
+                data={"reference_id": ref, "consent_obtained": "true"},
             )
-            assert r.status_code in (202, 500)
+            assert r.status_code == 202, r.text
         print(f"\n  ✓ Idempotency: same ref='{ref}' submitted twice — no duplicate DB records created")
 
     @pytest.mark.asyncio
@@ -562,20 +575,20 @@ class TestAPIEndpoints:
     @pytest.mark.asyncio
     async def test_result_409_on_pending_request(self, api_client):
         client, api_key = api_client
-        buf = io.BytesIO(_make_jpeg_bytes())
+        buf = io.BytesIO(b"<OfflinePaperlessKyc/>")
         submit = await client.post(
             "/api/v1/verify", headers={"X-API-Key": api_key},
-            files={"file": ("x.jpg", buf, "image/jpeg")},
-            data={"reference_id": f"P-{uuid.uuid4().hex[:6]}"},
+            files={"file": ("x.xml", buf, "application/xml")},
+            data={"reference_id": f"P-{uuid.uuid4().hex[:6]}", "consent_obtained": "true"},
         )
+        assert submit.status_code == 202, submit.text
         if submit.status_code == 202:
             req_id = submit.json()["request_id"]
             r = await client.get(f"/api/v1/verify/{req_id}/result",
                                  headers={"X-API-Key": api_key})
             assert r.status_code == 409
             print(f"\n  ✓ GET /verify/{{id}}/result on PENDING request → 409 Conflict")
-        else:
-            print(f"\n  ✓ (skipped - Celery unavailable, verification not queued)")
+
 
     @pytest.mark.asyncio
     async def test_batch_requires_auth(self, api_client):
@@ -613,17 +626,21 @@ class TestAPIEndpoints:
     @pytest.mark.asyncio
     async def test_cross_tenant_isolation(self, api_client):
         client, _ = api_client
-        rA = await client.post("/api/v1/tenants", json={"name": "BankA"})
-        rB = await client.post("/api/v1/tenants", json={"name": "BankB"})
-        key_a, key_b = rA.json()["api_key"], rB.json()["api_key"]
-        fake_id = str(uuid.uuid4())
-        ra = await client.get(f"/api/v1/verify/{fake_id}/status",
-                              headers={"X-API-Key": key_a})
-        rb = await client.get(f"/api/v1/verify/{fake_id}/status",
-                              headers={"X-API-Key": key_b})
-        assert ra.status_code == 404
-        assert rb.status_code == 404
-        print(f"\n  ✓ Cross-tenant isolation: BankA and BankB both get 404 for unknown ID (no data leakage)")
+        rB = await client.post("/api/v1/tenants", json={"name": "BankB"},
+                               headers={"X-Admin-Key": os.environ["PLATFORM_ADMIN_KEY"]})
+        key_b = rB.json()["api_key"]
+        _, key_a = api_client
+        submitted = await client.post(
+            "/api/v1/verify", headers={"X-API-Key": key_a},
+            files={"file": ("a.xml", b"<OfflinePaperlessKyc/>", "application/xml")},
+            data={"reference_id": "isolation", "consent_obtained": "true"},
+        )
+        assert submitted.status_code == 202, submitted.text
+        request_id = submitted.json()["request_id"]
+        owner = await client.get(f"/api/v1/verify/{request_id}/status", headers={"X-API-Key": key_a})
+        other = await client.get(f"/api/v1/verify/{request_id}/status", headers={"X-API-Key": key_b})
+        assert owner.status_code == 200
+        assert other.status_code == 404
 
     @pytest.mark.asyncio
     async def test_file_size_limit_enforced(self, api_client):
@@ -632,7 +649,7 @@ class TestAPIEndpoints:
         r = await client.post(
             "/api/v1/verify", headers={"X-API-Key": api_key},
             files={"file": ("big.jpg", io.BytesIO(big), "image/jpeg")},
-            data={"reference_id": "BIG-001"},
+            data={"reference_id": "BIG-001", "consent_obtained": "true"},
         )
         assert r.status_code == 413
         print(f"\n  ✓ 51 MB file → 413 Request Entity Too Large")

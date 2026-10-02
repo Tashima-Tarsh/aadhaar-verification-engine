@@ -86,7 +86,8 @@ def main():
     }
 
     output = Path(args.output)
-    output.write_text("\n".join(f"{k}={v}" for k, v in values.items()) + "\n")
+    with output.open("x", encoding="utf-8") as handle:
+        handle.write("\n".join(f"{k}={v}" for k, v in values.items()) + "\n")
     try:
         output.chmod(0o600)
     except OSError:

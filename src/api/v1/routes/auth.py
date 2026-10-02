@@ -1,11 +1,11 @@
 import secrets
 import uuid
+from datetime import datetime, timedelta
 
-import redis.asyncio as redis_async
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +19,7 @@ from src.core.security import (
     generate_api_key,
     hash_api_key,
 )
-from src.db.models import Tenant
+from src.db.models import Tenant, UsedRefreshToken
 from src.utils.crypto import AuthHandler
 
 router = APIRouter()
@@ -55,23 +55,28 @@ async def _rotate_refresh(raw_refresh_token: str, db: AsyncSession) -> tuple[Ten
     if not payload or payload.get("type") != "refresh" or not payload.get("jti"):
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
-    try:
-        redis = redis_async.from_url(settings.REDIS_URL, decode_responses=True)
+    if settings.RUNTIME_MODE == "single":
+        await db.execute(delete(UsedRefreshToken).where(UsedRefreshToken.expires_at < datetime.utcnow()))
+        db.add(UsedRefreshToken(jti=payload['jti'], expires_at=datetime.utcnow() +
+                               timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)))
         try:
-            ttl = max(settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, 60)
-            accepted = await redis.set(
-                f"refresh-used:{payload['jti']}",
-                "1",
-                ex=ttl,
-                nx=True,
-            )
-        finally:
-            await redis.aclose()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Authentication session store unavailable",
-        ) from exc
+            await db.commit()
+            accepted = True
+        except IntegrityError:
+            await db.rollback()
+            accepted = False
+    else:
+        import redis.asyncio as redis_async
+        try:
+            redis = redis_async.from_url(settings.REDIS_URL, decode_responses=True,
+                                         socket_connect_timeout=2, socket_timeout=2)
+            try:
+                ttl = max(settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400, 60)
+                accepted = await redis.set(f"refresh-used:{payload['jti']}", "1", ex=ttl, nx=True)
+            finally:
+                await redis.aclose()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Authentication session store unavailable") from exc
 
     if not accepted:
         raise HTTPException(status_code=401, detail="Refresh token already used")

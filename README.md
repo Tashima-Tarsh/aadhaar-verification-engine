@@ -1,5 +1,15 @@
 # Aadhaar Identity Verification & Trust Gateway
 
+## Run on one computer without Docker
+
+See [the single-user installation guide](docs/SINGLE_USER.md). The downloadable
+package runs a built UI, SQLite, encrypted local storage, and a persistent worker
+under one Python process. Start with `Start-Windows.cmd` or
+`python scripts/start_local.py`; open `http://127.0.0.1:8000/login/` after startup.
+The supported local verification path is signed Offline e-KYC ZIP/XML.
+
+The distributed deployment described below is a separate installation option.
+
 > **Verify the credential. Authenticate the person. Preserve the evidence.**
 
 [![Production Readiness](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-readiness.yml/badge.svg)](https://github.com/Tashima-Tarsh/aadhaar-verification-engine/actions/workflows/production-readiness.yml)
@@ -1032,5 +1042,15 @@ without changing the core trust model.
 ---
 
 # Aadhaar Identity Verification & Trust Gateway
+
+## Run on one computer without Docker
+
+See [the single-user installation guide](docs/SINGLE_USER.md). The downloadable
+package runs a built UI, SQLite, encrypted local storage, and a persistent worker
+under one Python process. Start with `Start-Windows.cmd` or
+`python scripts/start_local.py`; open `http://127.0.0.1:8000/login/` after startup.
+The supported local verification path is signed Offline e-KYC ZIP/XML.
+
+The distributed deployment described below is a separate installation option.
 
 **Identity infrastructure built around cryptographic evidence, consent, privacy and explicit trust levels.**
