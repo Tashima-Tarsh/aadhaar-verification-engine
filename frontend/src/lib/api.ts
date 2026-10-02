@@ -29,6 +29,8 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+let refreshPromise: Promise<unknown> | null = null
+
 api.interceptors.response.use(
   (res) => res,
   async (err) => {
@@ -36,17 +38,18 @@ api.interceptors.response.use(
     const url = String(original?.url || '')
     const authRequest = url.includes('/auth/browser-login') || url.includes('/auth/browser-refresh')
 
-    if (err.response?.status === 401 && !original?._retry && !authRequest) {
+    if (err.response?.status === 401 && original && !original._retry && !authRequest) {
       original._retry = true
       try {
-        await axios.post(
+        if (!refreshPromise) refreshPromise = axios.post(
           '/api/v1/auth/browser-refresh',
           null,
           {
             withCredentials: true,
             headers: csrfHeaders(),
           },
-        )
+        ).finally(() => { refreshPromise = null })
+        await refreshPromise
         return api(original)
       } catch {
         if (typeof window !== 'undefined') {

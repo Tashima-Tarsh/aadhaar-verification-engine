@@ -1,0 +1,37 @@
+name: single-user
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+jobs:
+  local-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked browser build dependencies
+        run: npm ci --prefix frontend
+      - name: Export the real browser application
+        run: npm run build:local --prefix frontend
+      - name: Install only the small local runtime
+        run: python -m pip install -r requirements-local.lock
+      - name: Exercise the real database, files, worker, HTTP API and restart recovery
+        run: python scripts/smoke_single.py
+      - name: Package without credentials or local data
+        run: python scripts/package_single.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aadhaar-Single-User-${{ runner.os }}
+          path: dist/Aadhaar-Single-User.zip

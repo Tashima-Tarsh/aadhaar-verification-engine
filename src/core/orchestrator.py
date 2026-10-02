@@ -6,9 +6,6 @@ from typing import Any, Dict, Optional
 from src.config.settings import settings
 from src.core.risk_scorer import RiskScoringEngine, RiskSignals
 from src.engines.address_normalizer import AddressNormalizer
-from src.engines.aadhaar_verifier import verify_aadhaar_qr
-from src.engines.preprocessing import assess_quality, load_image, run_preprocessing_pipeline
-from src.engines.qr_decoder import decode_qr
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +21,10 @@ class VerificationOrchestrator:
         selfie_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         start = time.time()
+        from src.engines.aadhaar_verifier import verify_aadhaar_qr
+        from src.engines.preprocessing import assess_quality, load_image, run_preprocessing_pipeline
+        from src.engines.qr_decoder import decode_qr
+
         raw_img = load_image(image_bytes)
         quality = assess_quality(raw_img)
         processed = run_preprocessing_pipeline(image_bytes)
@@ -147,7 +148,7 @@ class VerificationOrchestrator:
                 )
             return await self.verify_image(file_bytes, selfie_bytes)
 
-        from src.engines.document_processor import DocumentProcessor
+        from src.engines.document_processor import CredentialSignatureError, DocumentProcessor
 
         processor = DocumentProcessor()
         try:
@@ -172,6 +173,8 @@ class VerificationOrchestrator:
                     f"Unsupported source_type: {source_type}",
                     start,
                 )
+        except CredentialSignatureError as exc:
+            return self._error("ERR_INVALID_SIGNATURE", str(exc), start)
         except ValueError as exc:
             return self._error("ERR_DOCUMENT_INVALID", str(exc), start)
         except Exception:

@@ -162,3 +162,15 @@ frontend/.env.local
 # Runtime integration secrets (mTLS/private keys)
 secrets/
 .env.production
+
+# Generated credentials and local build state
+.env.backup.*
+.env.local
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo
+
+# Single-user encrypted data and private environment
+.local-data/
+.runtime/
+.venv-single/
+.env.single

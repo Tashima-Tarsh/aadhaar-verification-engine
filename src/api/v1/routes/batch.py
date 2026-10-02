@@ -17,7 +17,7 @@ from src.db.repositories.verification_repo import VerificationRepository
 from src.utils.crypto import encrypt_value
 from src.utils.storage import storage
 from src.utils.uploads import UploadLimitExceeded, read_upload_limited, validate_source_signature
-from src.workers.tasks import process_verification_task
+from src.services.dispatch import dispatch, persist_local_job
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,8 +43,8 @@ async def submit_bulk(
     password: Optional[str] = Form(None),
     webhook_url: Optional[str] = Form(None),
     consent_obtained: bool = Form(...),
-    consent_version: str = Form("identity-verification-v1"),
-    purpose: str = Form("IDENTITY_VERIFICATION"),
+    consent_version: str = Form("identity-verification-v1", max_length=32),
+    purpose: str = Form("IDENTITY_VERIFICATION", max_length=64),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
@@ -73,71 +73,83 @@ async def submit_bulk(
     per_file_max = settings.MAX_SINGLE_UPLOAD_MB * 1024 * 1024
     batch_max = settings.MAX_BULK_UPLOAD_MB * 1024 * 1024
 
-    for file in files:
-        try:
-            raw = await read_upload_limited(file, per_file_max)
-        except UploadLimitExceeded as exc:
-            raise HTTPException(status_code=413, detail=f"File too large: {file.filename}") from exc
-        if not raw:
-            raise HTTPException(status_code=400, detail=f"Empty file: {file.filename}")
+    saved_keys = []
+    try:
+        for file in files:
+            try:
+                raw = await read_upload_limited(file, per_file_max)
+            except UploadLimitExceeded as exc:
+                raise HTTPException(status_code=413, detail=f"File too large: {file.filename}") from exc
+            if not raw:
+                raise HTTPException(status_code=400, detail=f"Empty file: {file.filename}")
 
-        total_bytes += len(raw)
-        if total_bytes > batch_max:
-            raise HTTPException(status_code=413, detail="Batch upload size limit exceeded")
+            total_bytes += len(raw)
+            if total_bytes > batch_max:
+                raise HTTPException(status_code=413, detail="Batch upload size limit exceeded")
 
-        source_type = _source_type(file)
-        try:
-            validate_source_signature(raw, source_type)
-        except ValueError as exc:
-            raise HTTPException(status_code=415, detail=f"{file.filename}: {exc}") from exc
-        if source_type == "OFFLINE_EKYC_ZIP" and not password:
-            raise HTTPException(status_code=400, detail="Share code is required for e-KYC ZIP")
+            source_type = _source_type(file)
+            if source_type in {"IMAGE", "PDF"} and not settings.ALLOW_LEGACY_CUSTOM_QR:
+                raise HTTPException(status_code=422, detail="QR/PDF verification is not configured. Upload signed Offline e-KYC ZIP/XML.")
+            try:
+                validate_source_signature(raw, source_type)
+            except ValueError as exc:
+                raise HTTPException(status_code=415, detail=f"{file.filename}: {exc}") from exc
+            if source_type == "OFFLINE_EKYC_ZIP" and not password:
+                raise HTTPException(status_code=400, detail="Share code is required for e-KYC ZIP")
 
-        storage_key = storage.save_upload(
-            raw,
-            file.filename or "aadhaar-document",
-            tenant_id=str(tenant.id),
-        )
-        reference_id = f"bulk-{bulk_job.id}-{uuid.uuid4().hex[:12]}"
+            storage_key = storage.save_upload(
+                raw,
+                file.filename or "aadhaar-document",
+                tenant_id=str(tenant.id),
+            )
+            saved_keys.append(storage_key)
+            reference_id = f"bulk-{bulk_job.id}-{uuid.uuid4().hex[:12]}"
 
-        request = await repo.create_request(
-            {
-                "reference_id": reference_id,
-                "tenant_id": tenant.id,
-                "bulk_job_id": bulk_job.id,
-                "source_type": source_type,
-                "status": "PENDING",
-                "purpose": purpose,
-                "consent_obtained": True,
-                "consent_timestamp": datetime.utcnow(),
-                "consent_version": consent_version,
-                "biometric_mode": "NONE",
-                "biometric_result": "NOT_PERFORMED",
-                "document_storage_key": storage_key,
-            }
-        )
-        queued.append((request, storage_key, source_type))
+            request = await repo.create_request(
+                {
+                    "reference_id": reference_id,
+                    "tenant_id": tenant.id,
+                    "bulk_job_id": bulk_job.id,
+                    "source_type": source_type,
+                    "status": "PENDING",
+                    "purpose": purpose,
+                    "consent_obtained": True,
+                    "consent_timestamp": datetime.utcnow(),
+                    "consent_version": consent_version,
+                    "biometric_mode": "NONE",
+                    "biometric_result": "NOT_PERFORMED",
+                    "document_storage_key": storage_key,
+                }
+            )
+            payload = {
+                        "request_id": str(request.id),
+                        "tenant_id": str(tenant.id),
+                        "reference_id": request.reference_id,
+                        "storage_key": storage_key,
+                        "source_type": source_type,
+                        "password_encrypted": password_encrypted,
+                        "webhook_url": effective_webhook,
+                        "webhook_secret": tenant.webhook_secret,
+                    }
+            await persist_local_job(db, payload)
+            queued.append((request, payload))
 
-    await db.commit()
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        for key in saved_keys:
+            storage.delete(key)
+        if isinstance(exc, RuntimeError):
+            raise HTTPException(status_code=503, detail="Secure document storage unavailable") from exc
+        raise
 
     dispatched = 0
-    for request, storage_key, source_type in queued:
+    for request, payload in queued:
         try:
-            process_verification_task.apply_async(
-                kwargs={
-                    "request_id": str(request.id),
-                    "tenant_id": str(tenant.id),
-                    "reference_id": request.reference_id,
-                    "storage_key": storage_key,
-                    "source_type": source_type,
-                    "password_encrypted": password_encrypted,
-                    "webhook_url": effective_webhook,
-                    "webhook_secret": tenant.webhook_secret,
-                },
-                queue="aadhaar_verification",
-            )
+            dispatch(payload)
             dispatched += 1
         except Exception:
+            storage.delete(payload["storage_key"])
             logger.exception("Failed to queue batch request %s", request.id)
             request.status = "FAILED"
             request.verification_outcome = "QUEUE_ERROR"
@@ -201,6 +213,8 @@ async def get_batch_results(
 
     result = await db.execute(
         select(VerificationRequest)
+        .options(selectinload(VerificationRequest.result))
+        .order_by(VerificationRequest.created_at, VerificationRequest.id)
         .where(
             VerificationRequest.bulk_job_id == job_id,
             VerificationRequest.tenant_id == tenant.id,

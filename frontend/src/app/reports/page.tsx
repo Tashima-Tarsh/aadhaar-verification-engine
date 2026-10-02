@@ -24,26 +24,36 @@ export default function ReportsPage() {
   const [days, setDays] = useState(30)
   const [summary, setSummary] = useState<Summary | null>(null)
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [exporting, setExporting] = useState(false)
 
   const fetchSummary = async () => {
     setLoading(true)
+    setError('')
     try {
       const res = await api.get(`/reports/summary?days=${days}`)
       setSummary(res.data)
-    } catch {}
-    setLoading(false)
+    } catch {
+      setSummary(null)
+      setError('Could not load reports. Check that the application is running and try again.')
+    } finally { setLoading(false) }
   }
 
   useEffect(() => { fetchSummary() }, [days])
 
   const exportCsv = async () => {
-    const res = await api.get(`/reports/export/csv?days=${days}`, { responseType: 'blob' })
-    const href = URL.createObjectURL(res.data)
-    const a = document.createElement('a')
-    a.href = href
-    a.download = `aadhaar_verifications_${days}d.csv`
-    a.click()
-    URL.revokeObjectURL(href)
+    setExporting(true)
+    setError('')
+    try {
+      const res = await api.get(`/reports/export/csv?days=${days}`, { responseType: 'blob' })
+      const href = URL.createObjectURL(res.data)
+      const a = document.createElement('a')
+      a.href = href
+      a.download = `aadhaar_verifications_${days}d.csv`
+      a.click()
+      URL.revokeObjectURL(href)
+    } catch { setError('Could not export the report. Please try again.') }
+    finally { setExporting(false) }
   }
 
   const pieData = summary
@@ -52,7 +62,7 @@ export default function ReportsPage() {
 
   return (
     <div className="max-w-4xl mx-auto p-6 space-y-6">
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap gap-4 justify-between items-center">
         <h1 className="text-2xl font-bold text-gray-900">Reports</h1>
         <div className="flex gap-3">
           <select
@@ -67,14 +77,16 @@ export default function ReportsPage() {
           </select>
           <button
             onClick={exportCsv}
+            disabled={exporting}
             className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700"
           >
-            Export CSV
+            {exporting ? 'Exporting…' : 'Export CSV'}
           </button>
         </div>
       </div>
 
       {loading && <div className="text-gray-400 text-center py-10">Loading…</div>}
+      {error && <div role="alert" className="p-4 border rounded-xl bg-red-50 text-red-700">{error}</div>}
 
       {summary && !loading && (
         <>

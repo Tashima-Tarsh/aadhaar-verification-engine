@@ -17,11 +17,11 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install backend
-        run: pip install ".[test]"
+        run: pip install -r requirements-test.lock && pip install --no-deps -e .
       - name: Compile Python
         run: python -m compileall -q src alembic
       - name: Run V2 regression tests
-        run: pytest -q tests/test_v2_security.py
+        run: pytest -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -32,9 +32,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Install frontend
-        run: npm install
+        run: npm ci
       - name: Build frontend
         run: npm run build
 

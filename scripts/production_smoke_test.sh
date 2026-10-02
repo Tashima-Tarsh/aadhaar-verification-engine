@@ -1,6 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
+# This destructive cleanup is confined to a newly named, disposable smoke project.
+COMPOSE_PROJECT_NAME="aadhaar-smoke-$(date +%s)-$$"
+export COMPOSE_PROJECT_NAME
+
 ENV_FILE="${ENV_FILE:-.env.production}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
 

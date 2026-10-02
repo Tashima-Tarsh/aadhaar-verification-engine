@@ -91,7 +91,9 @@ class VerificationService:
         if signature_valid is None:
             signature_valid = result.get("qr_valid")
 
-        if processing_status == FAILED:
+        if result.get("error_code") == "ERR_INVALID_SIGNATURE":
+            outcome = "INVALID_SIGNATURE"
+        elif processing_status == FAILED:
             outcome = "ERROR"
         elif signature_valid is True:
             outcome = "CREDENTIAL_VERIFIED"

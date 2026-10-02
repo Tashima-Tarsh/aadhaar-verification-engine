@@ -32,6 +32,7 @@ async def get_summary(
             func.sum(
                 case((VerificationRequest.status == "COMPLETED", 1), else_=0)
             ).label("completed"),
+            func.sum(case((VerificationRequest.status == "FAILED", 1), else_=0)).label("failed"),
         ).where(
             VerificationRequest.tenant_id == tenant.id,
             VerificationRequest.created_at >= since,
@@ -41,7 +42,7 @@ async def get_summary(
 
     total = row.total or 0
     completed = row.completed or 0
-    failed = total - completed
+    failed = row.failed or 0
 
     risk_result = await db.execute(
         select(VerificationResult.risk_score, func.count(VerificationResult.id))

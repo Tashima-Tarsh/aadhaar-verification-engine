@@ -37,8 +37,8 @@ export default function LoginPage() {
       <div className="bg-white border rounded-2xl p-6 shadow-sm">
         <h1 className="text-2xl font-bold mb-2">Identity Operator Login</h1>
         <p className="text-sm text-gray-500 mb-6">
-          Use the tenant name and API key issued by the platform administrator.
-          The API key is exchanged for an HttpOnly browser session and is never retained in browser-readable storage.
+          Use the login name and API key printed when you start the application,
+          or the credentials provided by your administrator.
         </p>
         <form onSubmit={submit} className="space-y-4">
           <input
