@@ -29,8 +29,8 @@ class LivenessModule:
         selfie_bytes: bytes,
         document_photo_bytes: Optional[bytes] = None,
         use_deepface: bool = False,
-    ) -> Tuple[bool, float]:
-        """Returns (liveness_passed, confidence)."""
+    ) -> Tuple[Optional[bool], float]:
+        """Return local face comparison only; detection alone is inconclusive."""
         arr = np.frombuffer(selfie_bytes, dtype=np.uint8)
         selfie_img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if selfie_img is None:
@@ -49,7 +49,7 @@ class LivenessModule:
                     img1_path=selfie_img,
                     img2_path=doc_img,
                     model_name="VGG-Face",
-                    enforce_detection=False,
+                    enforce_detection=True,
                 )
                 match = result.get("verified", False)
                 dist = result.get("distance", 1.0)
@@ -57,4 +57,4 @@ class LivenessModule:
             except Exception as e:
                 logger.warning(f"DeepFace verification failed: {e}")
 
-        return True, confidence
+        return None, 0.0
